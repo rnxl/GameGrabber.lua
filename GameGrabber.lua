@@ -424,15 +424,19 @@ local function dumpRoot(inst, depth)
 	pushHard('<Item class="' .. esc(inst.ClassName) .. '" referent="' .. ref .. '">')
 	pushHard("<Properties>")
 	local out = { '<string name="Name">' .. esc(inst.Name) .. "</string>" }
-	pcall(serializeProps, inst, out)
+	if not stats.truncated then
+		pcall(serializeProps, inst, out)
+	end
 	pushHard(table.concat(out))
 	pushHard("</Properties>")
 
-	local ok, kids = pcall(readChildren, inst)
-	if ok and kids then
-		for _, k in ipairs(kids) do
-			if closed or stats.truncated then break end
-			if not emitted[k] and isEmittable(k) then pcall(dumpRoot, k, depth + 1) end
+	if not stats.truncated then
+		local ok, kids = pcall(readChildren, inst)
+		if ok and kids then
+			for _, k in ipairs(kids) do
+				if stats.truncated or closed then break end
+				if not emitted[k] and isEmittable(k) then pcall(dumpRoot, k, depth + 1) end
+			end
 		end
 	end
 	pushHard("</Item>")
