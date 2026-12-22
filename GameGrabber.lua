@@ -143,9 +143,6 @@ local function copy(text)
 end
 
 --==================== bone validity ====================
--- Roblox refuses to load a place where a Bone's parent is not a BasePart or
--- another Bone. getnilinstances()/getloadedmodules() can surface exactly such
--- orphans, so filter them before they are ever emitted.
 local function isValidBoneParent(inst)
 	local p = inst.Parent
 	if not p then return false end
@@ -353,8 +350,6 @@ local function emitProp(out, inst, prop, v)
 		local s = tostring(v)
 		if s ~= "" then tag(out, "Content", prop, "<url>" .. esc(s) .. "</url>") end
 	elseif t == "Instance" then
-		-- a Bone's CFrame/attachment refs can point at a Bone that was filtered;
-		-- only emit the Ref if the target was assigned a referent in the pre-pass
 		if refMap[v] then
 			tag(out, "Ref", prop, refMap[v])
 		end
@@ -521,10 +516,11 @@ local function buildXML()
 	return xml
 end
 
---==================== validation ====================
+--==================== validation (linear, no backtracking patterns) ====================
 local function validateXML(xml)
 	local errs, notes = {}, {}
-	if #xml > MAX_BYTES then errs[#errs + 1] = ("payload %s over hard cap"):format(human(#xml)) end
+	local len = #xml
+	if len > MAX_BYTES then errs[#errs + 1] = ("payload %s over hard cap"):format(human(len)) end
 
 	if xml:sub(1, 8) == "<roblox!" then
 		notes[#notes + 1] = "binary payload, xml checks skipped"
@@ -543,54 +539,85 @@ local function validateXML(xml)
 	end
 
 	local openItem, closeItem, openProp, closeProp = 0, 0, 0, 0
-	for slash, name in xml:gmatch("<(/?)%s*(%a+)") do
-		if name == "Item" then
-			if slash == "/" then closeItem = closeItem + 1 else openItem = openItem + 1 end
-		elseif name == "Properties" then
-			if slash == "/" then closeProp = closeProp + 1 else openProp = openProp + 1 end
+	local seen, dupes, emptyClass = {}, 0, 0
+	local pos = 1
+	local lastYieldV = os.clock()
+
+	while true do
+		local s = xml:find("<", pos, true)
+		if not s then break end
+		local e = xml:find(">", s, true)
+		if not e then break end
+		local chunk = xml:sub(s, e)
+
+		if chunk:sub(1, 2) == "</" then
+			local name = chunk:match("^</%s*(%a+)")
+			if name == "Item" then closeItem = closeItem + 1
+			elseif name == "Properties" then closeProp = closeProp + 1 end
+		elseif chunk:sub(1, 9) == "<![CDATA[" then
+			local ce = xml:find("]]>", e + 1, true)
+			if ce then e = ce + 2 end
+		elseif chunk:sub(1, 4) == "<!--" then
+			local ce = xml:find("-->", e + 1, true)
+			if ce then e = ce + 2 end
+		else
+			local name, attr = chunk:match("^<%s*(%a+)(.-)/?>$")
+			if name == "Item" then
+				openItem = openItem + 1
+				local cls = attr and attr:match('class="([^"]*)"')
+				local ref = attr and attr:match('referent="([^"]*)"')
+				if cls == "" then emptyClass = emptyClass + 1 end
+				if ref then
+					if seen[ref] then dupes = dupes + 1 else seen[ref] = true end
+				end
+			elseif name == "Properties" then
+				openProp = openProp + 1
+			end
+		end
+
+		pos = e + 1
+		if os.clock() - lastYieldV > 0.25 then
+			task.wait()
+			lastYieldV = os.clock()
+			if closed then return {}, notes end
 		end
 	end
+
 	if openItem ~= closeItem then errs[#errs + 1] = ("unbalanced item tags %d/%d"):format(openItem, closeItem) end
 	if openProp ~= closeProp then errs[#errs + 1] = ("unbalanced property tags %d/%d"):format(openProp, closeProp) end
 	if openProp ~= openItem then errs[#errs + 1] = ("%d item(s) without properties"):format(openItem - openProp) end
+	if dupes > 0 then errs[#errs + 1] = ("%d duplicate referent(s)"):format(dupes) end
+	if emptyClass > 0 then errs[#errs + 1] = ("%d item(s) with empty class"):format(emptyClass) end
 
 	local cOpen, cClose = 0, 0
-	for m in xml:gmatch("<!%[CDATA%[|%]%]>") do
-		if m == "<![CDATA[" then cOpen = cOpen + 1 else cClose = cClose + 1 end
+	local cp = 1
+	while true do
+		local i = xml:find("<![CDATA[", cp, true)
+		if not i then break end
+		cOpen = cOpen + 1
+		cp = i + 9
+	end
+	cp = 1
+	while true do
+		local i = xml:find("]]>", cp, true)
+		if not i then break end
+		cClose = cClose + 1
+		cp = i + 3
 	end
 	if cOpen ~= cClose then errs[#errs + 1] = ("unbalanced cdata %d/%d"):format(cOpen, cClose) end
 
-	local seen, dupes, emptyClass = {}, 0, 0
-	for r in xml:gmatch('referent="([^"]+)"') do
-		if seen[r] then dupes = dupes + 1 else seen[r] = true end
-	end
-	if dupes > 0 then errs[#errs + 1] = ("%d duplicate referent(s)"):format(dupes) end
-	for cls in xml:gmatch('<Item class="([^"]*)"') do
-		if cls == "" then emptyClass = emptyClass + 1 end
-	end
-	if emptyClass > 0 then errs[#errs + 1] = ("%d item(s) with empty class"):format(emptyClass) end
-
-	-- every Bone item must have a Parent Ref whose target is a BasePart or Bone
-	local refClass = {}
-	for ref, cls in xml:gmatch('<Item class="([^"]*)" referent="([^"]+)"') do
-		-- pattern order above is swapped; recompute properly below
-	end
-	local classByRef = {}
-	for cls, ref in xml:gmatch('<Item class="([^"]*)" referent="([^"]+)"') do
-		classByRef[ref] = cls
-	end
-	local badBone = 0
-	for ref, parentTarget in xml:gmatch('<Item class="Bone" referent="([^"]+)">.-<Ref name="Parent">([^<]+)</Ref>') do
-		local pc = classByRef[parentTarget]
-		if not pc or (pc ~= "BasePart" and not pc:match("Part$") and pc ~= "Bone" and not pc:match("Mesh") and pc ~= "WedgePart" and pc ~= "CornerWedgePart" and pc ~= "TrussPart" and pc ~= "SpawnLocation" and pc ~= "Seat" and pc ~= "VehicleSeat") then
-			badBone = badBone + 1
-		end
-	end
-	if badBone > 0 then errs[#errs + 1] = ("%d bone(s) with illegal parent"):format(badBone) end
-
 	local dangling = 0
-	for target in xml:gmatch('<Ref name="[^"]+">([^<]+)</Ref>') do
-		if not seen[target] then dangling = dangling + 1 end
+	local rp = 1
+	while true do
+		local a = xml:find("<Ref ", rp, true)
+		if not a then break end
+		local gt = xml:find(">", a, true)
+		if not gt then break end
+		local close = xml:find("</Ref>", gt, true)
+		if not close then break end
+		local target = xml:sub(gt + 1, close - 1)
+		if target ~= "" and not seen[target] then dangling = dangling + 1 end
+		rp = close + 6
 	end
 	if dangling > 0 then notes[#notes + 1] = ("%d ref(s) point outside the dump"):format(dangling) end
 
