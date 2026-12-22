@@ -44,7 +44,6 @@ local SOFT_LIMIT = MAX_BYTES - TAIL_RESERVE
 local MAX_PROP_BYTES = 8 * 1024 * 1024
 
 --==================== pacing ====================
--- how much wall time we burn before handing a frame back to the game
 local INTENSITY = {
 	gentle = { budget = 0.004, threads = 2 },
 	balanced = { budget = 0.010, threads = 4 },
@@ -89,7 +88,6 @@ local function finite(n)
 	return n
 end
 
--- shared getters, avoids allocating a closure per property read
 local function readProp(o, k) return o[k] end
 local function readChildren(o) return o:GetChildren() end
 local function readProps(o) return o:GetProperties() end
@@ -106,14 +104,18 @@ local function httpPost(url, body, headers)
 	for _, fn in ipairs(fns) do
 		if type(fn) == "function" then
 			local ok, res = pcall(fn, { Url = url, Method = "POST", Headers = headers, Body = body })
-			if ok and type(res) == "table" and res.StatusCode then return res.StatusCode, res.Body end
+			if ok and type(res) == "table" then
+				local code = res.StatusCode or (res.Status and res.Status.Code) or (res.success and 200) or nil
+				local rbody = res.Body or res.body or res.BodyString or ""
+				if code then return code, rbody end
+			end
 		end
 	end
 	local ok, res = pcall(function()
 		return HttpService:RequestAsync({ Url = url, Method = "POST", Headers = headers, Body = body })
 	end)
 	if ok and res then return res.StatusCode, res.Body end
-	return nil, "no usable HTTP function"
+	return nil, "no usable HTTP function (large body may exceed RequestAsync cap)"
 end
 
 local function copy(text)
@@ -162,9 +164,9 @@ end
 local function pushHard(s)
 	buffer[#buffer + 1] = s
 	bytes = bytes + #s
+	if bytes >= MAX_BYTES then stats.truncated = true end
 end
 
--- referents are handed out on demand, no separate walk
 local function refFor(inst)
 	local r = refMap[inst]
 	if r then return r end
@@ -186,7 +188,6 @@ local INT_PROPS = {
 	MaxVisibleGraphemes = true, Rotation = true, SliceScale = true,
 }
 
--- property lists are identical for every instance of a class, so cache them
 local propCache = {}
 
 local function namesFor(inst)
@@ -315,13 +316,16 @@ local CURATED = {
 	LuaSourceContainer = { "Source", "Disabled" },
 }
 
+local emittedProps
 local function serializeProps(inst, out)
 	local names = namesFor(inst)
+	emittedProps = {}
 	if names then
 		local n = 0
 		for _, prop in ipairs(names) do
 			if stats.truncated then break end
-			if not SKIP_PROPS[prop] then
+			if not SKIP_PROPS[prop] and not emittedProps[prop] then
+				emittedProps[prop] = true
 				n = n + 1
 				if n % 8 == 0 then breathe() end
 				local okv, v = pcall(readProp, inst, prop)
@@ -340,10 +344,13 @@ local function serializeProps(inst, out)
 	for class, props in pairs(CURATED) do
 		if inst:IsA(class) then
 			for _, prop in ipairs(props) do
-				local okv, v = pcall(readProp, inst, prop)
-				if okv and v ~= nil then
-					if forceAnchor and prop == "Anchored" then v = true end
-					pcall(emitProp, out, inst, prop, v)
+				if not emittedProps[prop] then
+					emittedProps[prop] = true
+					local okv, v = pcall(readProp, inst, prop)
+					if okv and v ~= nil then
+						if forceAnchor and prop == "Anchored" then v = true end
+						pcall(emitProp, out, inst, prop, v)
+					end
 				end
 			end
 		end
@@ -627,7 +634,7 @@ local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or V
 local winW = math.clamp(vp.X * (isMobile and 0.94 or 0.62), 320, 620)
 local winH = math.clamp(vp.Y * (isMobile and 0.78 or 0.72), 300, 540)
 
-local linkBox, reportPara
+local linkBox, reportPara, setLink, setReport
 
 local Window = WindUI:CreateWindow({
 	Title = "GameGrabber",
@@ -741,123 +748,3 @@ Tab:Toggle({
 Tab:Toggle({
 	Title = "Export only",
 	Desc = "skip the upload, save to the workspace folder",
-	Value = false,
-	Callback = function(v) exportOnly = v end,
-})
-
-Tab:Section({ Title = "Run" })
-
-Tab:Button({
-	Title = "Start",
-	Desc = "dump everything and get a link",
-	Icon = "upload",
-	Callback = function()
-		if busy then return end
-		busy = true
-		lastYield = os.clock()
-		progress(0.02, "starting...")
-		notify("Working", "dumping, this takes a while on big maps", "blue")
-
-		task.spawn(function()
-			local ok, data, method = pcall(exportGame)
-			if not ok or not data or #data < 300 then
-				busy = false
-				progress(0, "failed")
-				notify("Export failed", "could not read game data", "red")
-				return
-			end
-
-			local stamped = 0
-			if markEnabled and markText ~= "" then
-				local okw, marked, n = pcall(injectWatermark, data)
-				if okw and marked then
-					data, stamped = marked, (n or 0)
-				end
-			end
-			progress(0.94, "validating")
-			task.wait()
-
-			local errs, notes = validateXML(data)
-			local noteText = table.concat(notes, " · ")
-			if #errs > 0 then
-				busy = false
-				progress(0, "invalid")
-				pcall(function()
-					reportPara:SetDesc("failed: " .. table.concat(errs, " · "))
-				end)
-				notify("Validation failed", table.concat(errs, " · "), "red")
-				return
-			end
-			task.wait()
-
-			pcall(function()
-				reportPara:SetDesc(("kept %s · stamped %d · %s%s"):format(
-					human(#data), stamped, dropSummary(),
-					stats.truncated and " · truncated" or ""
-				) .. (noteText ~= "" and (" · " .. noteText) or ""))
-			end)
-
-			if exportOnly then
-				local name = dumpName()
-				local saved = writefile and pcall(writefile, name, data)
-				busy = false
-				progress(1, ("saved %s"):format(human(#data)))
-				if saved then
-					notify("Saved", ("%s via %s · %d stamped -> %s"):format(human(#data), method, stamped, name), "green")
-				else
-					notify("Save failed", "no writefile in this executor", "red")
-				end
-				return
-			end
-
-			local url, err = upload(data)
-			busy = false
-			if not url then
-				progress(0, "upload failed")
-				notify("Upload failed", err, "red")
-				return
-			end
-			lastLink = url
-			progress(1, "done")
-			pcall(function() linkBox:SetValue(url) end)
-			local copied = copy(url)
-			notify("Done", (copied and "link copied · " or "link ready · ") .. stamped .. " stamped · " .. url, "green")
-		end)
-	end,
-})
-
-Tab:Section({ Title = "Result" })
-
-linkBox = Tab:Input({
-	Title = "Download link",
-	Placeholder = "appears here",
-	Value = "",
-})
-
-reportPara = Tab:Paragraph({
-	Title = "Report",
-	Desc = "no dump yet",
-})
-
-Tab:Button({
-	Title = "Copy link",
-	Desc = "copy the last link to the clipboard",
-	Icon = "copy",
-	Callback = function()
-		if lastLink == "" then
-			notify("Nothing yet", "run a dump first", "orange")
-		elseif copy(lastLink) then
-			notify("Copied", lastLink, "green")
-		else
-			notify("No clipboard", "long-press the link field to copy manually", "orange")
-		end
-	end,
-})
-
-Tab:Paragraph({
-	Title = "Notes",
-	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap.",
-})
-
-Window:SelectTab(1)
-notify("Ready", "options set, hit Start", "green")
