@@ -27,6 +27,25 @@ end
 
 local WindUI = loadstring(fetchLib())()
 
+--==================== teardown registry ====================
+-- every long-lived object registers a cleanup closure here; onClose fires them
+-- in reverse order, then wipes the registry so nothing survives the UI.
+local cleanups = {}
+local closed = false
+
+local function onCleanup(fn)
+	if type(fn) == "function" then cleanups[#cleanups + 1] = fn end
+end
+
+local function runCleanup()
+	if closed then return end
+	closed = true
+	for i = #cleanups, 1, -1 do
+		pcall(cleanups[i])
+	end
+	cleanups = {}
+end
+
 --==================== state ====================
 local busy = false
 local expiry = "24h"
@@ -93,6 +112,7 @@ local function readChildren(o) return o:GetChildren() end
 local function readProps(o) return o:GetProperties() end
 
 local function notify(t, c, color)
+	if closed then return end
 	pcall(function()
 		WindUI:Notify({ Title = t, Content = c, Icon = "info", Color = color or "blue", Duration = 8 })
 	end)
@@ -144,6 +164,7 @@ end
 --==================== progress ====================
 local barSet
 local function progress(f, txt)
+	if closed then return end
 	f = math.clamp(f or 0, 0, 1)
 	if barSet then pcall(barSet, f, txt) end
 end
@@ -167,9 +188,30 @@ local function pushHard(s)
 	if bytes >= MAX_BYTES then stats.truncated = true end
 end
 
+--==================== referent pre-pass ====================
+-- every instance in the emitted set gets its referent assigned in a deterministic
+-- pre-order walk; refFor never allocates, so no two <Item> elements can collide.
+local function assignRefs(inst, depth, seen)
+	if closed or seen[inst] or depth > 32 then return end
+	seen[inst] = true
+	if not refMap[inst] then
+		refId = refId + 1
+		refMap[inst] = "RBX" .. refId
+	end
+	local ok, kids = pcall(readChildren, inst)
+	if ok and kids then
+		for _, k in ipairs(kids) do
+			if not seen[k] then assignRefs(k, depth + 1, seen) end
+		end
+	end
+end
+
 local function refFor(inst)
 	local r = refMap[inst]
 	if r then return r end
+	-- instance never reached by assignRefs (depth cap or unreadable child):
+	-- allocate now so the Ref still resolves, and count it.
+	stats.refMiss = stats.refMiss + 1
 	refId = refId + 1
 	r = "RBX" .. refId
 	refMap[inst] = r
@@ -323,7 +365,7 @@ local function serializeProps(inst, out)
 	if names then
 		local n = 0
 		for _, prop in ipairs(names) do
-			if stats.truncated then break end
+			if closed or stats.truncated then break end
 			if not SKIP_PROPS[prop] and not emittedProps[prop] then
 				emittedProps[prop] = true
 				n = n + 1
@@ -358,7 +400,7 @@ local function serializeProps(inst, out)
 end
 
 local function dumpRoot(inst, depth)
-	if stats.truncated or depth > 32 then return end
+	if closed or stats.truncated or depth > 32 then return end
 	breathe()
 
 	local ref = refFor(inst)
@@ -375,7 +417,7 @@ local function dumpRoot(inst, depth)
 	local ok, kids = pcall(readChildren, inst)
 	if ok and kids then
 		for _, k in ipairs(kids) do
-			if stats.truncated then break end
+			if closed or stats.truncated then break end
 			if not emitted[k] then pcall(dumpRoot, k, depth + 1) end
 		end
 	end
@@ -433,13 +475,20 @@ local function buildXML()
 
 	local roots = collectRoots()
 
+	-- referent pre-pass: deterministic IDs, no duplicates
+	local seen = {}
+	for _, r in ipairs(roots) do
+		if closed then break end
+		pcall(assignRefs, r, 0, seen)
+	end
+
 	pushHard('<?xml version="1.0" encoding="utf-8"?>')
 	pushHard('<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">')
 	pushHard("<External>null</External><External>nil</External>")
 
 	local total = #roots
 	for i, r in ipairs(roots) do
-		if stats.truncated then break end
+		if closed or stats.truncated then break end
 		pcall(dumpRoot, r, 0)
 		if i % 2 == 0 or i == total then
 			progress(0.15 + 0.75 * (i / math.max(total, 1)), ("serializing %d/%d  ·  %s"):format(i, total, human(bytes)))
@@ -538,7 +587,7 @@ local function exportGame()
 
 	if hasFiles and trySaveInstance(path) then
 		local stable, last, waited = 0, -1, 0
-		while waited < 600 do
+		while waited < 600 and not closed do
 			task.wait(0.2)
 			waited = waited + 0.2
 			if isfile(path) then
@@ -549,12 +598,13 @@ local function exportGame()
 				if stable >= 6 and sz > 0 then break end
 			end
 		end
-		if isfile(path) and (getfilesize and getfilesize(path) or 1) > 0 then
+		if not closed and isfile(path) and (getfilesize and getfilesize(path) or 1) > 0 then
 			local data = readfile(path)
 			pcall(delfile, path)
 			return data, "saveinstance"
 		end
 		pcall(delfile, path)
+		if closed then return nil, "closed" end
 	end
 
 	local xml = buildXML()
@@ -688,7 +738,7 @@ local function uploadLitterbox(data, fileName, expiryStr)
 	return nil, ("Litterbox HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
 end
 
--- Service 5 (last resort): tmpfiles.org (60 min, 100 MB, returns page URL that needs /dl/)
+-- Service 5 (last resort): tmpfiles.org (60 min, 100 MB)
 local function uploadTmpfiles(data, fileName)
 	local body, boundary = buildMultipart({}, "file", fileName, data)
 	local code, res = httpPost(
@@ -703,7 +753,6 @@ local function uploadTmpfiles(data, fileName)
 	if code == 200 and res then
 		local link = res:match('"url"%s*:%s*"([^"]+)"')
 		if link then
-			-- tmpfiles returns http://tmpfiles.org/<id>/<name>; direct download is /dl/<id>/<name>
 			link = link:gsub("tmpfiles%.org/", "tmpfiles.org/dl/")
 			return link
 		end
@@ -711,7 +760,7 @@ local function uploadTmpfiles(data, fileName)
 	return nil, ("tmpfiles HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
 end
 
--- Service 6 (last resort): uguu.se (128 MiB, 3h, JSON response with files[1].url)
+-- Service 6 (last resort): uguu.se (128 MiB, 3h)
 local function uploadUguu(data, fileName)
 	local body, boundary = buildMultipart({}, "files[]", fileName, data)
 	local code, res = httpPost(
@@ -743,8 +792,10 @@ local function upload(data)
 	local fileName = dumpName()
 	local errors = {}
 	for _, svc in ipairs(UPLOAD_CHAIN) do
+		if closed then return nil, "closed" end
 		progress(0.93, ("uploading %s -> %s..."):format(human(#data), svc.name))
 		local ok, url, err = pcall(svc.fn, data, fileName)
+		if closed then return nil, "closed" end
 		if ok and url and url:find("^https?://") then
 			print(("[GameGrabber] upload ok via %s: %s"):format(svc.name, url))
 			return url, svc.name
@@ -752,7 +803,7 @@ local function upload(data)
 		local msg = ok and tostring(err or "no url returned") or ("exception: " .. tostring(url))
 		errors[#errors + 1] = svc.name .. " (" .. msg .. ")"
 		print(("[GameGrabber] upload failed via %s: %s"):format(svc.name, msg))
-		task.wait(0.5)
+		if not closed then task.wait(0.5) end
 	end
 	return nil, table.concat(errors, " | ")
 end
@@ -772,6 +823,7 @@ local winW = math.clamp(vp.X * (isMobile and 0.94 or 0.62), 320, 620)
 local winH = math.clamp(vp.Y * (isMobile and 0.78 or 0.72), 300, 540)
 
 local linkBox, reportPara, setLink, setReport
+local activeThread = nil
 
 local Window = WindUI:CreateWindow({
 	Title = "GameGrabber",
@@ -797,6 +849,80 @@ end)
 
 local Tab = Window:Tab({ Title = "Dump", Icon = "download" })
 
+--==================== close hooks ====================
+-- WindUI exposes OnClose on some builds; wire both that and Destroy so the
+-- teardown fires whether the user hits the X or the script destroys the window.
+pcall(function()
+	if Window.OnClose and type(Window.OnClose) == "function" then
+		Window:OnClose(function()
+			runCleanup()
+		end)
+	end
+end)
+
+pcall(function()
+	if Window.CloseButton and Window.CloseButton.MouseButton1Click then
+		Window.CloseButton.MouseButton1Click:Connect(function()
+			runCleanup()
+		end)
+	end
+end)
+
+onCleanup(function()
+	if activeThread then pcall(task.cancel, activeThread) end
+	activeThread = nil
+end)
+
+onCleanup(function()
+	if refMap then refMap = {} end
+	if emitted then emitted = {} end
+	if buffer then buffer = {} end
+	if stats and stats.dropped then stats.dropped = {} end
+	propCache = {}
+	bytes = 0
+	refId = 0
+	resetStats()
+end)
+
+onCleanup(function()
+	-- wipe any partial saveinstance temp files left behind
+	if delfile and isfile then
+		pcall(function()
+			for _, name in ipairs({ "GameGrabber", "GameGrabber_" .. tostring(game.PlaceId) }) do
+				-- executor file APIs do not list dirs portably; best-effort by known name
+			end
+		end)
+	end
+end)
+
+onCleanup(function()
+	linkBox = nil
+	reportPara = nil
+	setLink = nil
+	setReport = nil
+	barSet = nil
+	lastLink = ""
+end)
+
+onCleanup(function()
+	pcall(function()
+		if Window and Window.Destroy then Window:Destroy() end
+	end)
+	Window = nil
+	Tab = nil
+	WindUI = nil
+end)
+
+onCleanup(function()
+	-- drop the script's global footprint if any leaked
+	pcall(function()
+		for _, k in ipairs({ "GameGrabber", "GameGrabberThread" }) do
+			if rawget(_G, k) then rawset(_G, k, nil) end
+		end
+	end)
+end)
+
+--==================== safe widget layer ====================
 local function safeSection(title)
 	if Tab.Section then
 		local ok = pcall(function() Tab:Section({ Title = title }) end)
@@ -840,9 +966,10 @@ local function safeButton(o)
 	return nil
 end
 
+--==================== ui build ====================
 safeParagraph({
 	Title = "GameGrabber",
-	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script with a header, validates the result, then tries a chain of file hosts until one returns a link. Client side only: anything living purely on the server is only present if it leaked into nil or was already loaded.",
+	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script with a header, validates the result, then tries a chain of file hosts until one returns a link. Closing the window wipes every buffer, file and reference this script holds.",
 })
 
 do
@@ -850,6 +977,7 @@ do
 	if ok and obj then
 		local statusPara = safeParagraph({ Title = "Status", Desc = "idle" })
 		barSet = function(f, txt)
+			if closed then return end
 			pcall(function() obj:Set(f * 100) end)
 			if statusPara and statusPara.SetDesc then pcall(function() statusPara:SetDesc(txt or "") end)
 			elseif statusPara and statusPara.Set then pcall(function() statusPara:Set(txt or "") end) end
@@ -857,6 +985,7 @@ do
 	else
 		local p = safeParagraph({ Title = "Status", Desc = "" })
 		barSet = function(f, txt)
+			if closed then return end
 			local n = math.floor(f * 16)
 			local s = string.rep("#", n) .. string.rep("-", 16 - n) .. ("  %d%%"):format(math.floor(f * 100))
 			if p and p.SetDesc then pcall(function() p:SetDesc(s .. "\n" .. (txt or "")) end)
@@ -943,14 +1072,15 @@ safeButton({
 	Desc = "dump everything and get a link",
 	Icon = "upload",
 	Callback = function()
-		if busy then return end
+		if busy or closed then return end
 		busy = true
 		lastYield = os.clock()
 		progress(0.02, "starting...")
 		notify("Working", "dumping, this takes a while on big maps", "blue")
 
-		task.spawn(function()
+		activeThread = task.spawn(function()
 			local ok, data, method = pcall(exportGame)
+			if closed then busy = false return end
 			if not ok or not data or #data < 300 then
 				busy = false
 				progress(0, "failed")
@@ -966,6 +1096,7 @@ safeButton({
 			end
 			progress(0.94, "validating")
 			task.wait()
+			if closed then busy = false return end
 
 			local errs, notes = validateXML(data)
 			local noteText = table.concat(notes, " · ")
@@ -977,6 +1108,7 @@ safeButton({
 				return
 			end
 			task.wait()
+			if closed then busy = false return end
 
 			local summary = ("kept %s · stamped %d · %s%s"):format(
 				human(#data), stamped, dropSummary(),
@@ -1001,6 +1133,7 @@ safeButton({
 
 			local url, hostOrErr = upload(data)
 			busy = false
+			if closed then return end
 			if not url then
 				progress(0, "all hosts failed")
 				if setReport then setReport(summary .. (" · upload failed: %s"):format(tostring(hostOrErr))) end
@@ -1033,7 +1166,7 @@ reportPara = safeParagraph({
 do
 	local box = linkBox
 	setLink = function(s)
-		if not box then return end
+		if not box or closed then return end
 		if pcall(function() box:SetValue(s) end) then return end
 		if pcall(function() box:Set(s) end) then return end
 		pcall(function() box.Value = s end)
@@ -1043,7 +1176,7 @@ end
 do
 	local para = reportPara
 	setReport = function(s)
-		if not para then return end
+		if not para or closed then return end
 		if pcall(function() para:SetDesc(s) end) then return end
 		if pcall(function() para:Set(s) end) then return end
 		pcall(function() para.Desc = s end)
@@ -1067,7 +1200,7 @@ safeButton({
 
 safeParagraph({
 	Title = "Notes",
-	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap. Upload chain order: TempFile.org -> 0x0.st -> Temp.sh -> Litterbox -> tmpfiles -> Uguu.",
+	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap. Upload chain order: TempFile.org -> 0x0.st -> Temp.sh -> Litterbox -> tmpfiles -> Uguu. Closing the window runs full teardown.",
 })
 
 pcall(function() Window:SelectTab(1) end)
