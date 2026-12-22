@@ -6,21 +6,18 @@
 	execute in-game. mobile + pc.
 
 	This revision:
-	- Asset packaging: when assets are captured, a zip is built in memory
-	  containing dump.rbxlx + assets/* + manifest.json + index.txt + README.txt
-	  and uploaded as the primary link. If the zip cannot be built or uploaded,
-	  the XML is uploaded instead. Zip writer uses STORED (no compression) with
-	  proper CRC32 and local/central directory records.
-	- Full XML validation: referent format (RBX + digits), duplicate referent
-	  detection, empty class detection, CDATA balance, dangling Ref targets,
-	  control-char check. CDATA and comment blocks are skipped during scans.
-	  Tag balance uses the writer's in-process counters as the authority.
-	- esc() and emitSource() strip invalid XML control characters (0x00-0x08,
-	  0x0B, 0x0C, 0x0E-0x1F) so output is always well-formed XML text.
-	- CRC32 yields every 500k bytes so the game stays responsive during
-	  packaging of large payloads.
-	- Package size cap: if XML + assets exceeds PACKAGE_LIMIT (200 MB) the zip
-	  is skipped and the XML is uploaded on its own.
+	- Caps raised: MAX_BYTES 400 MB -> 2 GB, PACKAGE_LIMIT 200 MB -> 2 GB,
+	  MAX_ASSET_TOTAL 256 MB -> 1 GB, MAX_ASSET_BYTES 64 MB -> 256 MB,
+	  MAX_ASSET_COUNT 4000 -> 10000.
+	- gofile.io added as the first host: no size cap on free tier, JSON API,
+	  works for very large dumps.
+	- Catbox added: 200 MB cap, permanent storage, plain-text URL response.
+	- Per-service size gates: every host declares maxBytes; upload() skips
+	  hosts whose cap is below the payload instead of wasting a round trip
+	  on a guaranteed 413/400.
+	- zipData is cleared before the XML fallback upload to lower peak memory.
+	- Error string lists every attempted host with its actual response, and
+	  which hosts were skipped for size, so a failed run explains itself.
 ]]
 
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -75,15 +72,15 @@ local lastLink = ""
 local markEnabled = true
 local markText = "github.com/rnxl/GameGrabber.lua"
 
-local MAX_BYTES = 400 * 1024 * 1024
+local MAX_BYTES = 2 * 1024 * 1024 * 1024
 local TAIL_RESERVE = 2 * 1024 * 1024
 local SOFT_LIMIT = MAX_BYTES - TAIL_RESERVE
 local MAX_PROP_BYTES = 8 * 1024 * 1024
 
-local MAX_ASSET_COUNT = 4000
-local MAX_ASSET_BYTES = 64 * 1024 * 1024
-local MAX_ASSET_TOTAL = 256 * 1024 * 1024
-local PACKAGE_LIMIT = 200 * 1024 * 1024
+local MAX_ASSET_COUNT = 10000
+local MAX_ASSET_BYTES = 256 * 1024 * 1024
+local MAX_ASSET_TOTAL = 1024 * 1024 * 1024
+local PACKAGE_LIMIT = 2 * 1024 * 1024 * 1024
 
 --==================== pacing ====================
 local INTENSITY = {
@@ -137,7 +134,8 @@ end
 local function human(b)
 	if b < 1024 then return b .. " B" end
 	if b < 1048576 then return ("%.1f KB"):format(b / 1024) end
-	return ("%.2f MB"):format(b / 1048576)
+	if b < 1073741824 then return ("%.2f MB"):format(b / 1048576) end
+	return ("%.2f GB"):format(b / 1073741824)
 end
 
 local function finite(n)
@@ -1408,6 +1406,59 @@ local function expiryHours()
 	return 24
 end
 
+-- gofile.io: no cap on free tier, JSON API, works for very large payloads
+local function uploadGofile(data, fileName)
+	local body, boundary = buildMultipart({}, "file", fileName, data)
+	local endpoints = {
+		"https://store1.gofile.io/uploadFile",
+		"https://upload.gofile.io/uploadfile",
+	}
+	local lastErr = "no endpoint reached"
+	for _, url in ipairs(endpoints) do
+		local code, res = httpPost(
+			url,
+			body,
+			{
+				["Content-Type"] = "multipart/form-data; boundary=" .. boundary,
+				["User-Agent"] = UA,
+				["Accept"] = "application/json",
+			}
+		)
+		if code == 200 and res then
+			local ok, parsed = pcall(HttpService.JSONDecode, HttpService, res)
+			if ok and type(parsed) == "table" then
+				local dp = parsed.data and parsed.data.downloadPage
+				if type(dp) == "string" and dp:find("^https?://") then return dp end
+			end
+			local link = res:match('"downloadPage"%s*:%s*"([^"]+)"')
+			if link then return link end
+		end
+		lastErr = ("gofile HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
+	end
+	return nil, lastErr
+end
+
+-- Catbox: 200 MB cap, permanent, plain-text URL response
+local function uploadCatbox(data, fileName)
+	local body, boundary = buildMultipart(
+		{ { "reqtype", "fileupload" } },
+		"fileToUpload", fileName, data
+	)
+	local code, res = httpPost(
+		"https://catbox.moe/user/api.php",
+		body,
+		{
+			["Content-Type"] = "multipart/form-data; boundary=" .. boundary,
+			["User-Agent"] = UA,
+			["Accept"] = "*/*",
+		}
+	)
+	if code == 200 and res and res:find("^https?://") then
+		return (res:gsub("%s+$", ""))
+	end
+	return nil, ("Catbox HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
+end
+
 local function uploadTempFileOrg(data, fileName, hours)
 	local body, boundary = buildMultipart(
 		{ { "expire", tostring(hours) } },
@@ -1533,33 +1584,50 @@ local function uploadUguu(data, fileName)
 	return nil, ("Uguu HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
 end
 
+local MB = 1024 * 1024
+local GB = 1024 * 1024 * 1024
+
 local UPLOAD_CHAIN = {
-	{ name = "TempFile.org", fn = function(d, n) return uploadTempFileOrg(d, n, math.min(expiryHours(), 48)) end },
-	{ name = "0x0.st",      fn = function(d, n) return upload0x0(d, n, expiryHours()) end },
-	{ name = "Temp.sh",     fn = function(d, n) return uploadTempSh(d, n) end },
-	{ name = "Litterbox",   fn = function(d, n) return uploadLitterbox(d, n, expiry) end },
-	{ name = "tmpfiles",    fn = function(d, n) return uploadTmpfiles(d, n) end },
-	{ name = "Uguu",        fn = function(d, n) return uploadUguu(d, n) end },
+	{ name = "gofile.io",     maxBytes = 10 * GB,  fn = function(d, n) return uploadGofile(d, n) end },
+	{ name = "Temp.sh",       maxBytes = 4 * GB,   fn = function(d, n) return uploadTempSh(d, n) end },
+	{ name = "Litterbox",     maxBytes = 1 * GB,   fn = function(d, n) return uploadLitterbox(d, n, expiry) end },
+	{ name = "0x0.st",        maxBytes = 512 * MB, fn = function(d, n) return upload0x0(d, n, expiryHours()) end },
+	{ name = "Catbox",        maxBytes = 200 * MB, fn = function(d, n) return uploadCatbox(d, n) end },
+	{ name = "TempFile.org",  maxBytes = 100 * MB, fn = function(d, n) return uploadTempFileOrg(d, n, math.min(expiryHours(), 48)) end },
+	{ name = "tmpfiles",      maxBytes = 100 * MB, fn = function(d, n) return uploadTmpfiles(d, n) end },
+	{ name = "Uguu",          maxBytes = 128 * MB, fn = function(d, n) return uploadUguu(d, n) end },
 }
 
 local function upload(data, givenName)
 	local fileName = givenName or dumpName()
+	local size = #data
 	local errors = {}
+	local skipped = {}
+
 	for _, svc in ipairs(UPLOAD_CHAIN) do
 		if closed then return nil, "closed" end
-		progress(0.96, ("uploading %s -> %s..."):format(human(#data), svc.name))
-		local ok, url, err = pcall(svc.fn, data, fileName)
-		if closed then return nil, "closed" end
-		if ok and url and url:find("^https?://") then
-			print(("[GameGrabber] upload ok via %s: %s"):format(svc.name, url))
-			return url, svc.name
+		if svc.maxBytes and size > svc.maxBytes then
+			skipped[#skipped + 1] = ("%s (>%s)"):format(svc.name, human(svc.maxBytes))
+		else
+			progress(0.96, ("uploading %s -> %s..."):format(human(size), svc.name))
+			local ok, url, err = pcall(svc.fn, data, fileName)
+			if closed then return nil, "closed" end
+			if ok and url and url:find("^https?://") then
+				print(("[GameGrabber] upload ok via %s: %s"):format(svc.name, url))
+				return url, svc.name
+			end
+			local msg = ok and tostring(err or "no url returned") or ("exception: " .. tostring(url))
+			errors[#errors + 1] = svc.name .. " (" .. msg .. ")"
+			print(("[GameGrabber] upload failed via %s: %s"):format(svc.name, msg))
+			if not closed then task.wait(0.5) end
 		end
-		local msg = ok and tostring(err or "no url returned") or ("exception: " .. tostring(url))
-		errors[#errors + 1] = svc.name .. " (" .. msg .. ")"
-		print(("[GameGrabber] upload failed via %s: %s"):format(svc.name, msg))
-		if not closed then task.wait(0.5) end
 	end
-	return nil, table.concat(errors, " | ")
+
+	local out = ("payload %s · "):format(human(size)) .. table.concat(errors, " | ")
+	if #skipped > 0 then
+		out = out .. " | skipped: " .. table.concat(skipped, ", ")
+	end
+	return nil, out
 end
 
 --==================== report ====================
@@ -1706,7 +1774,7 @@ end
 --==================== ui build ====================
 safeParagraph({
 	Title = "GameGrabber",
-	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script, validates the result, captures every referenced texture/mesh/asset into an assets folder with a manifest, packages the whole thing into a zip, then uploads it to a chain of file hosts. Full XML validation runs before upload; control characters are stripped so output is always well-formed XML. Closing the window wipes every buffer and reference this script holds.",
+	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script, validates the result, captures every referenced texture/mesh/asset into an assets folder with a manifest, packages the whole thing into a zip, then uploads it to a chain of file hosts with per-host size gates. Caps raised to 2 GB XML, 2 GB package, 1 GB assets; gofile.io and Catbox added for large dumps. Closing the window wipes every buffer and reference this script holds.",
 })
 
 do
@@ -1926,6 +1994,7 @@ safeButton({
 				uploadedAs = "zip"
 				if not url and not closed then
 					print("[GameGrabber] zip upload failed, falling back to xml")
+					zipData = nil
 					url, hostOrErr = upload(data, dumpName())
 					uploadedAs = "xml"
 				end
@@ -2011,7 +2080,7 @@ safeButton({
 
 safeParagraph({
 	Title = "Notes",
-	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap. Bones whose parent is not a BasePart or Bone are skipped. Full validation checks referent format, duplicate referents, empty class, CDATA balance, dangling Refs, control characters; output is well-formed XML. Zip packaging bundles dump.rbxlx + assets/ + manifest.json + index.txt + README.txt; if zip is too big (>200 MB) or fails to upload, XML is uploaded alone. Upload chain: TempFile.org -> 0x0.st -> Temp.sh -> Litterbox -> tmpfiles -> Uguu. Closing the window wipes in-memory state; downloaded files stay on disk.",
+	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. Caps: 2 GB XML, 2 GB package, 1 GB assets, 256 MB per asset. Host order with size gates: gofile.io (10 GB) -> Temp.sh (4 GB) -> Litterbox (1 GB) -> 0x0.st (512 MB) -> Catbox (200 MB) -> TempFile.org (100 MB) -> tmpfiles (100 MB) -> Uguu (128 MB). Hosts smaller than the payload are skipped. If every remaining host fails, the error string shows the payload size and each host's actual response. Closing the window wipes in-memory state; downloaded files stay on disk.",
 })
 
 pcall(function() Window:SelectTab(1) end)
