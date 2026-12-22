@@ -748,3 +748,144 @@ Tab:Toggle({
 Tab:Toggle({
 	Title = "Export only",
 	Desc = "skip the upload, save to the workspace folder",
+	Value = false,
+	Callback = function(v) exportOnly = v end,
+})
+
+Tab:Section({ Title = "Run" })
+
+Tab:Button({
+	Title = "Start",
+	Desc = "dump everything and get a link",
+	Icon = "upload",
+	Callback = function()
+		if busy then return end
+		busy = true
+		lastYield = os.clock()
+		progress(0.02, "starting...")
+		notify("Working", "dumping, this takes a while on big maps", "blue")
+
+		task.spawn(function()
+			local ok, data, method = pcall(exportGame)
+			if not ok or not data or #data < 300 then
+				busy = false
+				progress(0, "failed")
+				if setReport then setReport("export failed: could not read game data") end
+				notify("Export failed", "could not read game data", "red")
+				return
+			end
+
+			local stamped = 0
+			if markEnabled and markText ~= "" then
+				local okw, marked, n = pcall(injectWatermark, data)
+				if okw and marked then data, stamped = marked, (n or 0) end
+			end
+			progress(0.94, "validating")
+			task.wait()
+
+			local errs, notes = validateXML(data)
+			local noteText = table.concat(notes, " · ")
+			if #errs > 0 then
+				busy = false
+				progress(0, "invalid")
+				if setReport then setReport("validation failed: " .. table.concat(errs, " · ")) end
+				notify("Validation failed", table.concat(errs, " · "), "red")
+				return
+			end
+			task.wait()
+
+			local summary = ("kept %s · stamped %d · %s%s"):format(
+				human(#data), stamped, dropSummary(),
+				stats.truncated and " · truncated" or ""
+			) .. (noteText ~= "" and (" · " .. noteText) or "")
+			if setReport then setReport(summary) end
+
+			if exportOnly then
+				local name = dumpName()
+				local saved = writefile and pcall(writefile, name, data)
+				busy = false
+				progress(1, ("saved %s"):format(human(#data)))
+				if saved then
+					if setReport then setReport(summary .. (" · saved -> %s"):format(name)) end
+					notify("Saved", ("%s via %s · %d stamped -> %s"):format(human(#data), method, stamped, name), "green")
+				else
+					if setReport then setReport(summary .. " · save failed: no writefile") end
+					notify("Save failed", "no writefile in this executor", "red")
+				end
+				return
+			end
+
+			progress(0.93, ("uploading %s..."):format(human(#data)))
+			local url, err = upload(data)
+			busy = false
+			if not url then
+				progress(0, "upload failed")
+				if setReport then setReport(summary .. (" · upload failed: %s"):format(tostring(err))) end
+				notify("Upload failed", tostring(err), "red")
+				return
+			end
+			lastLink = url
+			progress(1, "done")
+			if setLink then setLink(url) end
+			if setReport then setReport(summary .. " · uploaded") end
+			local copied = copy(url)
+			notify("Done", (copied and "link copied · " or "link ready · ") .. stamped .. " stamped · " .. url, "green")
+		end)
+	end,
+})
+
+Tab:Section({ Title = "Result" })
+
+linkBox = Tab:Input({
+	Title = "Download link",
+	Placeholder = "appears here",
+	Value = "",
+})
+
+reportPara = Tab:Paragraph({
+	Title = "Report",
+	Desc = "no dump yet",
+})
+
+do
+	local box = linkBox
+	setLink = function(s)
+		if not box then return end
+		if pcall(function() box:SetValue(s) end) then return end
+		if pcall(function() box:Set(s) end) then return end
+		pcall(function() box.Value = s end)
+	end
+end
+
+do
+	local para = reportPara
+	setReport = function(s)
+		if not para then return end
+		if pcall(function() para:SetDesc(s) end) then return end
+		if pcall(function() para:Set(s) end) then return end
+		pcall(function() para.Desc = s end)
+	end
+end
+
+Tab:Button({
+	Title = "Copy link",
+	Desc = "copy the last link to the clipboard",
+	Icon = "copy",
+	Callback = function()
+		if lastLink == "" then
+			notify("Nothing yet", "run a dump first", "orange")
+		elseif copy(lastLink) then
+			notify("Copied", lastLink, "green")
+		else
+			notify("No clipboard", "long-press the link field to copy manually", "orange")
+		end
+	end,
+})
+
+Tab:Paragraph({
+	Title = "Notes",
+	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap.",
+})
+
+Window:SelectTab(1)
+notify("Ready", "options set, hit Start", "green")
