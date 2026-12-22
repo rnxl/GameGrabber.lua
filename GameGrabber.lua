@@ -1,6 +1,6 @@
 --[[
 	GameGrabber
-	dumps the current game to a single rbxlx and mirrors it to litterbox
+	dumps the current game to a single rbxlx and mirrors it to a file host
 	github.com/rnxl/GameGrabber.lua
 
 	execute in-game. mobile + pc.
@@ -562,7 +562,7 @@ local function exportGame()
 	return xml, "manual"
 end
 
---==================== upload ====================
+--==================== upload chain ====================
 local BOUNDARY_POOL = { "----WebKitFormBoundary", "----GeckoFormBoundary", "----FormBoundary", "----boundary" }
 
 local function randomToken(n)
@@ -575,33 +575,102 @@ local function randomToken(n)
 	return table.concat(t)
 end
 
-local function upload(data)
+local function buildMultipart(fields, fileField, fileName, data)
 	local boundary = BOUNDARY_POOL[math.random(1, #BOUNDARY_POOL)] .. randomToken(math.random(14, 22))
-	local body = table.concat({
-		"--", boundary, "\r\n",
-		'Content-Disposition: form-data; name="reqtype"', "\r\n\r\n",
-		"fileupload", "\r\n",
-		"--", boundary, "\r\n",
-		'Content-Disposition: form-data; name="time"', "\r\n\r\n",
-		expiry, "\r\n",
-		"--", boundary, "\r\n",
-		'Content-Disposition: form-data; name="fileToUpload"; filename="', dumpName(), '"', "\r\n",
-		"Content-Type: application/octet-stream", "\r\n\r\n",
-		data, "\r\n",
-		"--", boundary, "--", "\r\n",
-	})
+	local parts = {}
+	for _, f in ipairs(fields) do
+		parts[#parts + 1] = "--" .. boundary
+		parts[#parts + 1] = 'Content-Disposition: form-data; name="' .. f[1] .. '"'
+		parts[#parts + 1] = ""
+		parts[#parts + 1] = f[2]
+	end
+	parts[#parts + 1] = "--" .. boundary
+	parts[#parts + 1] = 'Content-Disposition: form-data; name="' .. fileField .. '"; filename="' .. fileName .. '"'
+	parts[#parts + 1] = "Content-Type: application/octet-stream"
+	parts[#parts + 1] = ""
+	parts[#parts + 1] = data
+	parts[#parts + 1] = "--" .. boundary .. "--"
+	parts[#parts + 1] = ""
+	return table.concat(parts, "\r\n"), boundary
+end
 
-	task.wait(math.random(100, 400) / 1000)
+local function expiryHours()
+	if expiry == "1h" then return 1 end
+	if expiry == "12h" then return 12 end
+	if expiry == "24h" then return 24 end
+	if expiry == "72h" then return 72 end
+	return 24
+end
 
-	local ticker = task.spawn(function()
-		local t = 0
-		while busy do
-			t = t + 0.1
-			progress(math.min(0.97, 0.93 + (t / (t + 25)) * 0.06), ("uploading %s..."):format(human(#data)))
-			task.wait(0.1)
-		end
-	end)
+-- Service 1: TempFile.org (100 MB, 1-48h, no-auth REST API)
+local function uploadTempFileOrg(data, fileName, hours)
+	local body, boundary = buildMultipart(
+		{ { "expire", tostring(hours) } },
+		"file", fileName, data
+	)
+	local code, res = httpPost(
+		"https://tempfile.org/api/upload",
+		body,
+		{
+			["Content-Type"] = "multipart/form-data; boundary=" .. boundary,
+			["User-Agent"] = UA,
+			["Accept"] = "application/json",
+		}
+	)
+	if code == 200 and res then
+		local ok, parsed = pcall(HttpService.JSONDecode, HttpService, res)
+		if ok and parsed and parsed.url then return parsed.url end
+		local link = res:match('"url"%s*:%s*"([^"]+)"')
+		if link then return link end
+	end
+	return nil, ("TempFile.org HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
+end
 
+-- Service 2: 0x0.st (512 MB, expires parameter in hours)
+local function upload0x0(data, fileName, hours)
+	local body, boundary = buildMultipart(
+		{ { "expires", tostring(hours) } },
+		"file", fileName, data
+	)
+	local code, res = httpPost(
+		"https://0x0.st",
+		body,
+		{
+			["Content-Type"] = "multipart/form-data; boundary=" .. boundary,
+			["User-Agent"] = UA,
+			["Accept"] = "*/*",
+		}
+	)
+	if code == 200 and res and res:find("^https?://") then
+		return (res:gsub("%s+$", ""))
+	end
+	return nil, ("0x0.st HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
+end
+
+-- Service 3: Temp.sh (4 GB, 3 days)
+local function uploadTempSh(data, fileName)
+	local body, boundary = buildMultipart({}, "file", fileName, data)
+	local code, res = httpPost(
+		"https://temp.sh/upload",
+		body,
+		{
+			["Content-Type"] = "multipart/form-data; boundary=" .. boundary,
+			["User-Agent"] = UA,
+			["Accept"] = "*/*",
+		}
+	)
+	if code == 200 and res and res:find("^https?://") then
+		return (res:gsub("%s+$", ""))
+	end
+	return nil, ("Temp.sh HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
+end
+
+-- Service 4: Litterbox (1 GB, 1/12/24/72h)
+local function uploadLitterbox(data, fileName, expiryStr)
+	local body, boundary = buildMultipart(
+		{ { "reqtype", "fileupload" }, { "time", expiryStr } },
+		"fileToUpload", fileName, data
+	)
 	local code, res = httpPost(
 		"https://litterbox.catbox.moe/resources/internals/api.php",
 		body,
@@ -613,11 +682,79 @@ local function upload(data)
 			["Referer"] = "https://litterbox.catbox.moe/",
 		}
 	)
-	pcall(task.cancel, ticker)
-	if code ~= 200 or not res or not res:find("^https?://") then
-		return nil, ("HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 160))
+	if code == 200 and res and res:find("^https?://") then
+		return (res:gsub("%s+$", ""))
 	end
-	return (res:gsub("%s+$", ""))
+	return nil, ("Litterbox HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
+end
+
+-- Service 5 (last resort): tmpfiles.org (60 min, 100 MB, returns page URL that needs /dl/)
+local function uploadTmpfiles(data, fileName)
+	local body, boundary = buildMultipart({}, "file", fileName, data)
+	local code, res = httpPost(
+		"https://tmpfiles.org/api/v1/upload",
+		body,
+		{
+			["Content-Type"] = "multipart/form-data; boundary=" .. boundary,
+			["User-Agent"] = UA,
+			["Accept"] = "application/json",
+		}
+	)
+	if code == 200 and res then
+		local link = res:match('"url"%s*:%s*"([^"]+)"')
+		if link then
+			-- tmpfiles returns http://tmpfiles.org/<id>/<name>; direct download is /dl/<id>/<name>
+			link = link:gsub("tmpfiles%.org/", "tmpfiles.org/dl/")
+			return link
+		end
+	end
+	return nil, ("tmpfiles HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
+end
+
+-- Service 6 (last resort): uguu.se (128 MiB, 3h, JSON response with files[1].url)
+local function uploadUguu(data, fileName)
+	local body, boundary = buildMultipart({}, "files[]", fileName, data)
+	local code, res = httpPost(
+		"https://uguu.se/upload?output=text",
+		body,
+		{
+			["Content-Type"] = "multipart/form-data; boundary=" .. boundary,
+			["User-Agent"] = UA,
+			["Accept"] = "*/*",
+		}
+	)
+	if code == 200 and res then
+		local link = res:match("https?://[%w%._%-/]+")
+		if link then return (link:gsub("%s+$", "")) end
+	end
+	return nil, ("Uguu HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
+end
+
+local UPLOAD_CHAIN = {
+	{ name = "TempFile.org", fn = function(d, n) return uploadTempFileOrg(d, n, math.min(expiryHours(), 48)) end },
+	{ name = "0x0.st",      fn = function(d, n) return upload0x0(d, n, expiryHours()) end },
+	{ name = "Temp.sh",     fn = function(d, n) return uploadTempSh(d, n) end },
+	{ name = "Litterbox",   fn = function(d, n) return uploadLitterbox(d, n, expiry) end },
+	{ name = "tmpfiles",    fn = function(d, n) return uploadTmpfiles(d, n) end },
+	{ name = "Uguu",        fn = function(d, n) return uploadUguu(d, n) end },
+}
+
+local function upload(data)
+	local fileName = dumpName()
+	local errors = {}
+	for _, svc in ipairs(UPLOAD_CHAIN) do
+		progress(0.93, ("uploading %s -> %s..."):format(human(#data), svc.name))
+		local ok, url, err = pcall(svc.fn, data, fileName)
+		if ok and url and url:find("^https?://") then
+			print(("[GameGrabber] upload ok via %s: %s"):format(svc.name, url))
+			return url, svc.name
+		end
+		local msg = ok and tostring(err or "no url returned") or ("exception: " .. tostring(url))
+		errors[#errors + 1] = svc.name .. " (" .. msg .. ")"
+		print(("[GameGrabber] upload failed via %s: %s"):format(svc.name, msg))
+		task.wait(0.5)
+	end
+	return nil, table.concat(errors, " | ")
 end
 
 --==================== report ====================
@@ -660,7 +797,6 @@ end)
 
 local Tab = Window:Tab({ Title = "Dump", Icon = "download" })
 
---==================== safe widget layer ====================
 local function safeSection(title)
 	if Tab.Section then
 		local ok = pcall(function() Tab:Section({ Title = title }) end)
@@ -704,10 +840,9 @@ local function safeButton(o)
 	return nil
 end
 
---==================== ui build ====================
 safeParagraph({
 	Title = "GameGrabber",
-	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script with a header, validates the result, then mirrors it to litterbox. Client side only: anything living purely on the server is only present if it leaked into nil or was already loaded.",
+	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script with a header, validates the result, then tries a chain of file hosts until one returns a link. Client side only: anything living purely on the server is only present if it leaked into nil or was already loaded.",
 })
 
 do
@@ -767,7 +902,7 @@ safeSection("Options")
 
 safeDropdown({
 	Title = "Link lifetime",
-	Desc = "how long the link stays alive",
+	Desc = "how long the link stays alive (24h recommended)",
 	Values = { "1h", "12h", "24h", "72h" },
 	Value = "24h",
 	Callback = function(v) expiry = v end,
@@ -864,21 +999,20 @@ safeButton({
 				return
 			end
 
-			progress(0.93, ("uploading %s..."):format(human(#data)))
-			local url, err = upload(data)
+			local url, hostOrErr = upload(data)
 			busy = false
 			if not url then
-				progress(0, "upload failed")
-				if setReport then setReport(summary .. (" · upload failed: %s"):format(tostring(err))) end
-				notify("Upload failed", tostring(err), "red")
+				progress(0, "all hosts failed")
+				if setReport then setReport(summary .. (" · upload failed: %s"):format(tostring(hostOrErr))) end
+				notify("Upload failed", "every host failed: " .. tostring(hostOrErr), "red")
 				return
 			end
 			lastLink = url
 			progress(1, "done")
 			if setLink then setLink(url) end
-			if setReport then setReport(summary .. " · uploaded") end
+			if setReport then setReport(summary .. (" · uploaded via %s"):format(tostring(hostOrErr))) end
 			local copied = copy(url)
-			notify("Done", (copied and "link copied · " or "link ready · ") .. stamped .. " stamped · " .. url, "green")
+			notify("Done", (copied and "link copied · " or "link ready · ") .. stamped .. " stamped · " .. tostring(hostOrErr) .. " · " .. url, "green")
 		end)
 	end,
 })
@@ -933,7 +1067,7 @@ safeButton({
 
 safeParagraph({
 	Title = "Notes",
-	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap.",
+	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap. Upload chain order: TempFile.org -> 0x0.st -> Temp.sh -> Litterbox -> tmpfiles -> Uguu.",
 })
 
 pcall(function() Window:SelectTab(1) end)
