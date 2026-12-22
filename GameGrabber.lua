@@ -13,7 +13,8 @@
 	  scans; use the in-process openItem/closeItem/openProp/closeProp counters
 	  as the authoritative tag balance, string scan only for referent dupes,
 	  empty class, dangling Refs and CDATA balance.
-	- injectWatermark: escape ]]> in markText so user input cannot break CDATA.
+	- injectWatermark: escape the CDATA terminator in markText so user input
+	  cannot break the CDATA wrapper.
 	- isValidBoneParent: wrap Parent and IsA in pcall; skip destroyed instances.
 	- skippedBone: tracked in a set so assignRefs and dumpRoot cannot double-count.
 	- assignRefs: breathe() + closed check inside the child loop.
@@ -211,7 +212,6 @@ end
 
 local function injectWatermark(xml)
 	if not markEnabled or markText == "" then return xml, 0 end
-	-- escape % for gsub replacement, and ]]> so markText cannot break the CDATA wrapper
 	local safe = buildMark():gsub("%%", "%%%%"):gsub("]]>", "]]]]><![CDATA[>")
 	local out, n = xml:gsub('(<ProtectedString name="Source">%s*<!%[CDATA%[)', "%1" .. safe)
 	return out, n or 0
@@ -230,8 +230,6 @@ local refMap, emitted, buffer, bytes, refId = {}, {}, {}, 0, 0
 
 local function pushHard(s)
 	local len = #s
-	-- skip large content once we are near the soft limit, or when a large push
-	-- would cross the hard cap; small tags always write so tag balance holds.
 	if len > 4096 and (bytes >= SOFT_LIMIT or bytes + len > MAX_BYTES) then
 		stats.truncated = true
 		return
@@ -453,8 +451,6 @@ local function serializeProps(inst, out)
 	end
 end
 
--- dumpRoot: open tag and close tag are always paired; tag counters are set at
--- the exact push points so validateXML can trust them.
 local function dumpRoot(inst, depth)
 	if closed or stats.truncated or depth > 32 then return end
 	if not isEmittable(inst) then return end
@@ -572,9 +568,6 @@ local function buildXML()
 end
 
 --==================== validation ====================
--- Tag balance is read from the authoritative counters set inside dumpRoot.
--- The string scan below only checks referent uniqueness, empty class, CDATA
--- balance, and dangling Refs, and skips CDATA and comment blocks.
 local function validateXML(xml)
 	local errs, notes = {}, {}
 	local len = #xml
@@ -606,7 +599,6 @@ local function validateXML(xml)
 		errs[#errs + 1] = ("%d item(s) without properties"):format(stats.openItem - stats.openProp)
 	end
 
-	-- pass 1: collect referents from <Item ...> tags, skipping CDATA and comments
 	local seen, dupes, emptyClass = {}, 0, 0
 	local pos = 1
 	local lastYieldV = os.clock()
@@ -642,7 +634,6 @@ local function validateXML(xml)
 		end
 	end
 
-	-- pass 2: dangling Refs, again skipping CDATA and comments
 	local dangling = 0
 	pos = 1
 	while pos <= len do
@@ -674,7 +665,6 @@ local function validateXML(xml)
 		end
 	end
 
-	-- CDATA balance via plain substring counting
 	local cOpen, cClose = 0, 0
 	local cp = 1
 	while true do
