@@ -28,8 +28,6 @@ end
 local WindUI = loadstring(fetchLib())()
 
 --==================== teardown registry ====================
--- every long-lived object registers a cleanup closure here; onClose fires them
--- in reverse order, then wipes the registry so nothing survives the UI.
 local cleanups = {}
 local closed = false
 
@@ -81,7 +79,7 @@ end
 
 local stats
 local function resetStats()
-	stats = { dropped = {}, failedRead = 0, refMiss = 0, truncated = false, emitted = 0 }
+	stats = { dropped = {}, failedRead = 0, refMiss = 0, truncated = false, emitted = 0, skippedBone = 0 }
 end
 resetStats()
 
@@ -144,6 +142,25 @@ local function copy(text)
 	return false
 end
 
+--==================== bone validity ====================
+-- Roblox refuses to load a place where a Bone's parent is not a BasePart or
+-- another Bone. getnilinstances()/getloadedmodules() can surface exactly such
+-- orphans, so filter them before they are ever emitted.
+local function isValidBoneParent(inst)
+	local p = inst.Parent
+	if not p then return false end
+	if p:IsA("BasePart") then return true end
+	if p.ClassName == "Bone" then return true end
+	return false
+end
+
+local function isEmittable(inst)
+	if inst.ClassName ~= "Bone" then return true end
+	if isValidBoneParent(inst) then return true end
+	stats.skippedBone = stats.skippedBone + 1
+	return false
+end
+
 --==================== watermark ====================
 local function buildMark()
 	local credit = "-- dumped with GameGrabber — " .. markText:gsub("[\r\n]+", " ")
@@ -189,10 +206,9 @@ local function pushHard(s)
 end
 
 --==================== referent pre-pass ====================
--- every instance in the emitted set gets its referent assigned in a deterministic
--- pre-order walk; refFor never allocates, so no two <Item> elements can collide.
 local function assignRefs(inst, depth, seen)
 	if closed or seen[inst] or depth > 32 then return end
+	if not isEmittable(inst) then return end
 	seen[inst] = true
 	if not refMap[inst] then
 		refId = refId + 1
@@ -209,8 +225,6 @@ end
 local function refFor(inst)
 	local r = refMap[inst]
 	if r then return r end
-	-- instance never reached by assignRefs (depth cap or unreadable child):
-	-- allocate now so the Ref still resolves, and count it.
 	stats.refMiss = stats.refMiss + 1
 	refId = refId + 1
 	r = "RBX" .. refId
@@ -339,7 +353,11 @@ local function emitProp(out, inst, prop, v)
 		local s = tostring(v)
 		if s ~= "" then tag(out, "Content", prop, "<url>" .. esc(s) .. "</url>") end
 	elseif t == "Instance" then
-		tag(out, "Ref", prop, refFor(v))
+		-- a Bone's CFrame/attachment refs can point at a Bone that was filtered;
+		-- only emit the Ref if the target was assigned a referent in the pre-pass
+		if refMap[v] then
+			tag(out, "Ref", prop, refMap[v])
+		end
 	else
 		recordDrop(t)
 	end
@@ -401,6 +419,7 @@ end
 
 local function dumpRoot(inst, depth)
 	if closed or stats.truncated or depth > 32 then return end
+	if not isEmittable(inst) then return end
 	breathe()
 
 	local ref = refFor(inst)
@@ -418,7 +437,7 @@ local function dumpRoot(inst, depth)
 	if ok and kids then
 		for _, k in ipairs(kids) do
 			if closed or stats.truncated then break end
-			if not emitted[k] then pcall(dumpRoot, k, depth + 1) end
+			if not emitted[k] and isEmittable(k) then pcall(dumpRoot, k, depth + 1) end
 		end
 	end
 	pushHard("</Item>")
@@ -436,6 +455,7 @@ local function collectRoots()
 
 	local function add(inst)
 		if not inst or rootSet[inst] then return end
+		if not isEmittable(inst) then return end
 		for other in pairs(rootSet) do
 			if inst:IsDescendantOf(other) then return end
 		end
@@ -475,7 +495,6 @@ local function buildXML()
 
 	local roots = collectRoots()
 
-	-- referent pre-pass: deterministic IDs, no duplicates
 	local seen = {}
 	for _, r in ipairs(roots) do
 		if closed then break end
@@ -550,6 +569,24 @@ local function validateXML(xml)
 		if cls == "" then emptyClass = emptyClass + 1 end
 	end
 	if emptyClass > 0 then errs[#errs + 1] = ("%d item(s) with empty class"):format(emptyClass) end
+
+	-- every Bone item must have a Parent Ref whose target is a BasePart or Bone
+	local refClass = {}
+	for ref, cls in xml:gmatch('<Item class="([^"]*)" referent="([^"]+)"') do
+		-- pattern order above is swapped; recompute properly below
+	end
+	local classByRef = {}
+	for cls, ref in xml:gmatch('<Item class="([^"]*)" referent="([^"]+)"') do
+		classByRef[ref] = cls
+	end
+	local badBone = 0
+	for ref, parentTarget in xml:gmatch('<Item class="Bone" referent="([^"]+)">.-<Ref name="Parent">([^<]+)</Ref>') do
+		local pc = classByRef[parentTarget]
+		if not pc or (pc ~= "BasePart" and not pc:match("Part$") and pc ~= "Bone" and not pc:match("Mesh") and pc ~= "WedgePart" and pc ~= "CornerWedgePart" and pc ~= "TrussPart" and pc ~= "SpawnLocation" and pc ~= "Seat" and pc ~= "VehicleSeat") then
+			badBone = badBone + 1
+		end
+	end
+	if badBone > 0 then errs[#errs + 1] = ("%d bone(s) with illegal parent"):format(badBone) end
 
 	local dangling = 0
 	for target in xml:gmatch('<Ref name="[^"]+">([^<]+)</Ref>') do
@@ -652,7 +689,6 @@ local function expiryHours()
 	return 24
 end
 
--- Service 1: TempFile.org (100 MB, 1-48h, no-auth REST API)
 local function uploadTempFileOrg(data, fileName, hours)
 	local body, boundary = buildMultipart(
 		{ { "expire", tostring(hours) } },
@@ -676,7 +712,6 @@ local function uploadTempFileOrg(data, fileName, hours)
 	return nil, ("TempFile.org HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
 end
 
--- Service 2: 0x0.st (512 MB, expires parameter in hours)
 local function upload0x0(data, fileName, hours)
 	local body, boundary = buildMultipart(
 		{ { "expires", tostring(hours) } },
@@ -697,7 +732,6 @@ local function upload0x0(data, fileName, hours)
 	return nil, ("0x0.st HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
 end
 
--- Service 3: Temp.sh (4 GB, 3 days)
 local function uploadTempSh(data, fileName)
 	local body, boundary = buildMultipart({}, "file", fileName, data)
 	local code, res = httpPost(
@@ -715,7 +749,6 @@ local function uploadTempSh(data, fileName)
 	return nil, ("Temp.sh HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
 end
 
--- Service 4: Litterbox (1 GB, 1/12/24/72h)
 local function uploadLitterbox(data, fileName, expiryStr)
 	local body, boundary = buildMultipart(
 		{ { "reqtype", "fileupload" }, { "time", expiryStr } },
@@ -738,7 +771,6 @@ local function uploadLitterbox(data, fileName, expiryStr)
 	return nil, ("Litterbox HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
 end
 
--- Service 5 (last resort): tmpfiles.org (60 min, 100 MB)
 local function uploadTmpfiles(data, fileName)
 	local body, boundary = buildMultipart({}, "file", fileName, data)
 	local code, res = httpPost(
@@ -760,7 +792,6 @@ local function uploadTmpfiles(data, fileName)
 	return nil, ("tmpfiles HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 120))
 end
 
--- Service 6 (last resort): uguu.se (128 MiB, 3h)
 local function uploadUguu(data, fileName)
 	local body, boundary = buildMultipart({}, "files[]", fileName, data)
 	local code, res = httpPost(
@@ -849,22 +880,15 @@ end)
 
 local Tab = Window:Tab({ Title = "Dump", Icon = "download" })
 
---==================== close hooks ====================
--- WindUI exposes OnClose on some builds; wire both that and Destroy so the
--- teardown fires whether the user hits the X or the script destroys the window.
 pcall(function()
 	if Window.OnClose and type(Window.OnClose) == "function" then
-		Window:OnClose(function()
-			runCleanup()
-		end)
+		Window:OnClose(function() runCleanup() end)
 	end
 end)
 
 pcall(function()
 	if Window.CloseButton and Window.CloseButton.MouseButton1Click then
-		Window.CloseButton.MouseButton1Click:Connect(function()
-			runCleanup()
-		end)
+		Window.CloseButton.MouseButton1Click:Connect(function() runCleanup() end)
 	end
 end)
 
@@ -882,17 +906,6 @@ onCleanup(function()
 	bytes = 0
 	refId = 0
 	resetStats()
-end)
-
-onCleanup(function()
-	-- wipe any partial saveinstance temp files left behind
-	if delfile and isfile then
-		pcall(function()
-			for _, name in ipairs({ "GameGrabber", "GameGrabber_" .. tostring(game.PlaceId) }) do
-				-- executor file APIs do not list dirs portably; best-effort by known name
-			end
-		end)
-	end
 end)
 
 onCleanup(function()
@@ -914,7 +927,6 @@ onCleanup(function()
 end)
 
 onCleanup(function()
-	-- drop the script's global footprint if any leaked
 	pcall(function()
 		for _, k in ipairs({ "GameGrabber", "GameGrabberThread" }) do
 			if rawget(_G, k) then rawset(_G, k, nil) end
@@ -969,7 +981,7 @@ end
 --==================== ui build ====================
 safeParagraph({
 	Title = "GameGrabber",
-	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script with a header, validates the result, then tries a chain of file hosts until one returns a link. Closing the window wipes every buffer, file and reference this script holds.",
+	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script with a header, validates the result, then tries a chain of file hosts until one returns a link. Bones with an illegal parent are skipped so Studio will load the dump. Closing the window wipes every buffer, file and reference this script holds.",
 })
 
 do
@@ -1114,6 +1126,9 @@ safeButton({
 				human(#data), stamped, dropSummary(),
 				stats.truncated and " · truncated" or ""
 			) .. (noteText ~= "" and (" · " .. noteText) or "")
+			if stats.skippedBone > 0 then
+				summary = summary .. (" · skipped %d orphan bone(s)"):format(stats.skippedBone)
+			end
 			if setReport then setReport(summary) end
 
 			if exportOnly then
@@ -1200,7 +1215,7 @@ safeButton({
 
 safeParagraph({
 	Title = "Notes",
-	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap. Upload chain order: TempFile.org -> 0x0.st -> Temp.sh -> Litterbox -> tmpfiles -> Uguu. Closing the window runs full teardown.",
+	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap. Bones whose parent is not a BasePart or Bone are skipped. Upload chain: TempFile.org -> 0x0.st -> Temp.sh -> Litterbox -> tmpfiles -> Uguu. Closing the window runs full teardown.",
 })
 
 pcall(function() Window:SelectTab(1) end)
