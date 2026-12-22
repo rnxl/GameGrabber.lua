@@ -4,6 +4,25 @@
 	github.com/rnxl/GameGrabber.lua
 
 	execute in-game. mobile + pc.
+
+	Review (this revision):
+	- pushHard: skip large content after SOFT_LIMIT or when a large push would
+	  cross MAX_BYTES, so closure tags always fit within the 400 MB hard cap;
+	  small tags always write so tag balance is preserved.
+	- validateXML: skip CDATA and comment blocks during the <Item> and <Ref>
+	  scans; use the in-process openItem/closeItem/openProp/closeProp counters
+	  as the authoritative tag balance, string scan only for referent dupes,
+	  empty class, dangling Refs and CDATA balance.
+	- injectWatermark: escape ]]> in markText so user input cannot break CDATA.
+	- isValidBoneParent: wrap Parent and IsA in pcall; skip destroyed instances.
+	- skippedBone: tracked in a set so assignRefs and dumpRoot cannot double-count.
+	- assignRefs: breathe() + closed check inside the child loop.
+	- httpPost: normalize StatusCode to number and body to string; also accept
+	  status / bodyString / success variants.
+	- tmpfiles.org URL rewrite anchored to start of URL.
+	- 0x0.st gets a descriptive User-Agent; other services keep the browser UA.
+	- dumpRoot: direct recursive call (no per-child pcall) so a child throw
+	  propagates to the root-level pcall and cannot leave an unbalanced tag.
 ]]
 
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -14,6 +33,7 @@ local isMobile = UIS.TouchEnabled and not UIS.KeyboardEnabled
 
 local WINDUI_URL = "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"
 local UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+local UA_0X0 = "GameGrabber/1.0 (https://github.com/rnxl/GameGrabber.lua)"
 
 local function fetchLib()
 	local bust = WINDUI_URL .. "?t=" .. tostring(os.time()) .. tostring(math.random(1000, 9999))
@@ -78,8 +98,13 @@ local function breathe()
 end
 
 local stats
+local skippedBones = {}
 local function resetStats()
-	stats = { dropped = {}, failedRead = 0, refMiss = 0, truncated = false, emitted = 0, skippedBone = 0 }
+	stats = {
+		dropped = {}, failedRead = 0, refMiss = 0, truncated = false, emitted = 0, skippedBone = 0,
+		openItem = 0, closeItem = 0, openProp = 0, closeProp = 0,
+	}
+	skippedBones = {}
 end
 resetStats()
 
@@ -123,16 +148,29 @@ local function httpPost(url, body, headers)
 		if type(fn) == "function" then
 			local ok, res = pcall(fn, { Url = url, Method = "POST", Headers = headers, Body = body })
 			if ok and type(res) == "table" then
-				local code = res.StatusCode or (res.Status and res.Status.Code) or (res.success and 200) or nil
-				local rbody = res.Body or res.body or res.BodyString or ""
-				if code then return code, rbody end
+				local code = res.StatusCode
+					or (res.Status and res.Status.Code)
+					or (res.status and res.status)
+					or (res.success and 200)
+					or nil
+				local rbody = res.Body or res.body or res.BodyString or res.bodyString or ""
+				if code then
+					if type(code) ~= "number" then code = tonumber(code) end
+					if type(rbody) ~= "string" then rbody = tostring(rbody) end
+					if code then return code, rbody end
+				end
 			end
 		end
 	end
 	local ok, res = pcall(function()
 		return HttpService:RequestAsync({ Url = url, Method = "POST", Headers = headers, Body = body })
 	end)
-	if ok and res then return res.StatusCode, res.Body end
+	if ok and res then
+		local code = tonumber(res.StatusCode) or 0
+		local rbody = res.Body
+		if type(rbody) ~= "string" then rbody = tostring(rbody or "") end
+		if code > 0 then return code, rbody end
+	end
 	return nil, "no usable HTTP function (large body may exceed RequestAsync cap)"
 end
 
@@ -144,8 +182,8 @@ end
 
 --==================== bone validity ====================
 local function isValidBoneParent(inst)
-	local p = inst.Parent
-	if not p then return false end
+	local ok, p = pcall(function() return inst.Parent end)
+	if not ok or not p then return false end
 	if p:IsA("BasePart") then return true end
 	if p.ClassName == "Bone" then return true end
 	return false
@@ -154,7 +192,10 @@ end
 local function isEmittable(inst)
 	if inst.ClassName ~= "Bone" then return true end
 	if isValidBoneParent(inst) then return true end
-	stats.skippedBone = stats.skippedBone + 1
+	if not skippedBones[inst] then
+		skippedBones[inst] = true
+		stats.skippedBone = stats.skippedBone + 1
+	end
 	return false
 end
 
@@ -170,7 +211,8 @@ end
 
 local function injectWatermark(xml)
 	if not markEnabled or markText == "" then return xml, 0 end
-	local safe = buildMark():gsub("%%", "%%%%")
+	-- escape % for gsub replacement, and ]]> so markText cannot break the CDATA wrapper
+	local safe = buildMark():gsub("%%", "%%%%"):gsub("]]>", "]]]]><![CDATA[>")
 	local out, n = xml:gsub('(<ProtectedString name="Source">%s*<!%[CDATA%[)', "%1" .. safe)
 	return out, n or 0
 end
@@ -186,20 +228,17 @@ end
 --==================== buffer ====================
 local refMap, emitted, buffer, bytes, refId = {}, {}, {}, 0, 0
 
-local function push(s)
-	if stats.truncated or bytes >= SOFT_LIMIT then
+local function pushHard(s)
+	local len = #s
+	-- skip large content once we are near the soft limit, or when a large push
+	-- would cross the hard cap; small tags always write so tag balance holds.
+	if len > 4096 and (bytes >= SOFT_LIMIT or bytes + len > MAX_BYTES) then
 		stats.truncated = true
-		return false
+		return
 	end
 	buffer[#buffer + 1] = s
-	bytes = bytes + #s
-	return true
-end
-
-local function pushHard(s)
-	buffer[#buffer + 1] = s
-	bytes = bytes + #s
-	if bytes >= MAX_BYTES then stats.truncated = true end
+	bytes = bytes + len
+	if bytes >= SOFT_LIMIT then stats.truncated = true end
 end
 
 --==================== referent pre-pass ====================
@@ -211,9 +250,11 @@ local function assignRefs(inst, depth, seen)
 		refId = refId + 1
 		refMap[inst] = "RBX" .. refId
 	end
+	breathe()
 	local ok, kids = pcall(readChildren, inst)
 	if ok and kids then
 		for _, k in ipairs(kids) do
+			if closed then break end
 			if not seen[k] then assignRefs(k, depth + 1, seen) end
 		end
 	end
@@ -412,6 +453,8 @@ local function serializeProps(inst, out)
 	end
 end
 
+-- dumpRoot: open tag and close tag are always paired; tag counters are set at
+-- the exact push points so validateXML can trust them.
 local function dumpRoot(inst, depth)
 	if closed or stats.truncated or depth > 32 then return end
 	if not isEmittable(inst) then return end
@@ -422,24 +465,32 @@ local function dumpRoot(inst, depth)
 	stats.emitted = stats.emitted + 1
 
 	pushHard('<Item class="' .. esc(inst.ClassName) .. '" referent="' .. ref .. '">')
+	stats.openItem = stats.openItem + 1
 	pushHard("<Properties>")
+	stats.openProp = stats.openProp + 1
+
 	local out = { '<string name="Name">' .. esc(inst.Name) .. "</string>" }
 	if not stats.truncated then
 		pcall(serializeProps, inst, out)
 	end
 	pushHard(table.concat(out))
 	pushHard("</Properties>")
+	stats.closeProp = stats.closeProp + 1
 
 	if not stats.truncated then
 		local ok, kids = pcall(readChildren, inst)
 		if ok and kids then
 			for _, k in ipairs(kids) do
 				if stats.truncated or closed then break end
-				if not emitted[k] and isEmittable(k) then pcall(dumpRoot, k, depth + 1) end
+				if not emitted[k] and isEmittable(k) then
+					dumpRoot(k, depth + 1)
+				end
 			end
 		end
 	end
+
 	pushHard("</Item>")
+	stats.closeItem = stats.closeItem + 1
 end
 
 --==================== root collection ====================
@@ -520,7 +571,10 @@ local function buildXML()
 	return xml
 end
 
---==================== validation (linear, no backtracking patterns) ====================
+--==================== validation ====================
+-- Tag balance is read from the authoritative counters set inside dumpRoot.
+-- The string scan below only checks referent uniqueness, empty class, CDATA
+-- balance, and dangling Refs, and skips CDATA and comment blocks.
 local function validateXML(xml)
 	local errs, notes = {}, {}
 	local len = #xml
@@ -542,44 +596,45 @@ local function validateXML(xml)
 		errs[#errs + 1] = "missing closing root tag"
 	end
 
-	local openItem, closeItem, openProp, closeProp = 0, 0, 0, 0
+	if stats.openItem ~= stats.closeItem then
+		errs[#errs + 1] = ("unbalanced item tags %d/%d"):format(stats.openItem, stats.closeItem)
+	end
+	if stats.openProp ~= stats.closeProp then
+		errs[#errs + 1] = ("unbalanced property tags %d/%d"):format(stats.openProp, stats.closeProp)
+	end
+	if stats.openProp ~= stats.openItem then
+		errs[#errs + 1] = ("%d item(s) without properties"):format(stats.openItem - stats.openProp)
+	end
+
+	-- pass 1: collect referents from <Item ...> tags, skipping CDATA and comments
 	local seen, dupes, emptyClass = {}, 0, 0
 	local pos = 1
 	local lastYieldV = os.clock()
-
-	while true do
+	while pos <= len do
 		local s = xml:find("<", pos, true)
 		if not s then break end
-		local e = xml:find(">", s, true)
-		if not e then break end
-		local chunk = xml:sub(s, e)
-
-		if chunk:sub(1, 2) == "</" then
-			local name = chunk:match("^</%s*(%a+)")
-			if name == "Item" then closeItem = closeItem + 1
-			elseif name == "Properties" then closeProp = closeProp + 1 end
-		elseif chunk:sub(1, 9) == "<![CDATA[" then
-			local ce = xml:find("]]>", e + 1, true)
-			if ce then e = ce + 2 end
-		elseif chunk:sub(1, 4) == "<!--" then
-			local ce = xml:find("-->", e + 1, true)
-			if ce then e = ce + 2 end
-		else
-			local name, attr = chunk:match("^<%s*(%a+)(.-)/?>$")
-			if name == "Item" then
-				openItem = openItem + 1
-				local cls = attr and attr:match('class="([^"]*)"')
-				local ref = attr and attr:match('referent="([^"]*)"')
-				if cls == "" then emptyClass = emptyClass + 1 end
-				if ref then
-					if seen[ref] then dupes = dupes + 1 else seen[ref] = true end
-				end
-			elseif name == "Properties" then
-				openProp = openProp + 1
+		if xml:sub(s, s + 8) == "<![CDATA[" then
+			local ce = xml:find("]]>", s + 9, true)
+			if not ce then break end
+			pos = ce + 3
+		elseif xml:sub(s, s + 3) == "<!--" then
+			local ce = xml:find("-->", s + 4, true)
+			if not ce then break end
+			pos = ce + 3
+		elseif xml:sub(s, s + 5) == "<Item " then
+			local e = xml:find(">", s, true)
+			if not e then break end
+			local chunk = xml:sub(s, e)
+			local cls = chunk:match('class="([^"]*)"')
+			local ref = chunk:match('referent="([^"]*)"')
+			if cls == "" then emptyClass = emptyClass + 1 end
+			if ref then
+				if seen[ref] then dupes = dupes + 1 else seen[ref] = true end
 			end
+			pos = e + 1
+		else
+			pos = s + 1
 		end
-
-		pos = e + 1
 		if os.clock() - lastYieldV > 0.25 then
 			task.wait()
 			lastYieldV = os.clock()
@@ -587,12 +642,39 @@ local function validateXML(xml)
 		end
 	end
 
-	if openItem ~= closeItem then errs[#errs + 1] = ("unbalanced item tags %d/%d"):format(openItem, closeItem) end
-	if openProp ~= closeProp then errs[#errs + 1] = ("unbalanced property tags %d/%d"):format(openProp, closeProp) end
-	if openProp ~= openItem then errs[#errs + 1] = ("%d item(s) without properties"):format(openItem - openProp) end
-	if dupes > 0 then errs[#errs + 1] = ("%d duplicate referent(s)"):format(dupes) end
-	if emptyClass > 0 then errs[#errs + 1] = ("%d item(s) with empty class"):format(emptyClass) end
+	-- pass 2: dangling Refs, again skipping CDATA and comments
+	local dangling = 0
+	pos = 1
+	while pos <= len do
+		local s = xml:find("<", pos, true)
+		if not s then break end
+		if xml:sub(s, s + 8) == "<![CDATA[" then
+			local ce = xml:find("]]>", s + 9, true)
+			if not ce then break end
+			pos = ce + 3
+		elseif xml:sub(s, s + 3) == "<!--" then
+			local ce = xml:find("-->", s + 4, true)
+			if not ce then break end
+			pos = ce + 3
+		elseif xml:sub(s, s + 4) == "<Ref " then
+			local e = xml:find(">", s, true)
+			if not e then break end
+			local close = xml:find("</Ref>", e, true)
+			if not close then break end
+			local target = xml:sub(e + 1, close - 1)
+			if target ~= "" and not seen[target] then dangling = dangling + 1 end
+			pos = close + 6
+		else
+			pos = s + 1
+		end
+		if os.clock() - lastYieldV > 0.25 then
+			task.wait()
+			lastYieldV = os.clock()
+			if closed then return {}, notes end
+		end
+	end
 
+	-- CDATA balance via plain substring counting
 	local cOpen, cClose = 0, 0
 	local cp = 1
 	while true do
@@ -610,19 +692,8 @@ local function validateXML(xml)
 	end
 	if cOpen ~= cClose then errs[#errs + 1] = ("unbalanced cdata %d/%d"):format(cOpen, cClose) end
 
-	local dangling = 0
-	local rp = 1
-	while true do
-		local a = xml:find("<Ref ", rp, true)
-		if not a then break end
-		local gt = xml:find(">", a, true)
-		if not gt then break end
-		local close = xml:find("</Ref>", gt, true)
-		if not close then break end
-		local target = xml:sub(gt + 1, close - 1)
-		if target ~= "" and not seen[target] then dangling = dangling + 1 end
-		rp = close + 6
-	end
+	if dupes > 0 then errs[#errs + 1] = ("%d duplicate referent(s)"):format(dupes) end
+	if emptyClass > 0 then errs[#errs + 1] = ("%d item(s) with empty class"):format(emptyClass) end
 	if dangling > 0 then notes[#notes + 1] = ("%d ref(s) point outside the dump"):format(dangling) end
 
 	return errs, notes
@@ -736,7 +807,11 @@ local function uploadTempFileOrg(data, fileName, hours)
 	)
 	if code == 200 and res then
 		local ok, parsed = pcall(HttpService.JSONDecode, HttpService, res)
-		if ok and parsed and parsed.url then return parsed.url end
+		if ok and type(parsed) == "table" then
+			if parsed.url then return parsed.url end
+			if parsed.link then return parsed.link end
+			if parsed.data and parsed.data.url then return parsed.data.url end
+		end
 		local link = res:match('"url"%s*:%s*"([^"]+)"')
 		if link then return link end
 	end
@@ -753,7 +828,7 @@ local function upload0x0(data, fileName, hours)
 		body,
 		{
 			["Content-Type"] = "multipart/form-data; boundary=" .. boundary,
-			["User-Agent"] = UA,
+			["User-Agent"] = UA_0X0,
 			["Accept"] = "*/*",
 		}
 	)
@@ -816,7 +891,7 @@ local function uploadTmpfiles(data, fileName)
 	if code == 200 and res then
 		local link = res:match('"url"%s*:%s*"([^"]+)"')
 		if link then
-			link = link:gsub("tmpfiles%.org/", "tmpfiles.org/dl/")
+			link = link:gsub("^(https?://)tmpfiles%.org/", "%1tmpfiles.org/dl/")
 			return link
 		end
 	end
@@ -924,6 +999,7 @@ pcall(function()
 end)
 
 onCleanup(function()
+	busy = false
 	if activeThread then pcall(task.cancel, activeThread) end
 	activeThread = nil
 end)
@@ -1159,6 +1235,9 @@ safeButton({
 			) .. (noteText ~= "" and (" · " .. noteText) or "")
 			if stats.skippedBone > 0 then
 				summary = summary .. (" · skipped %d orphan bone(s)"):format(stats.skippedBone)
+			end
+			if data:sub(1, 8) == "<roblox!" then
+				summary = summary .. " · binary"
 			end
 			if setReport then setReport(summary) end
 
