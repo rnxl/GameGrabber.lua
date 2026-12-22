@@ -648,17 +648,64 @@ local Window = WindUI:CreateWindow({
 	SideBarWidth = isMobile and 132 or 190,
 })
 
-Window:EditOpenButton({
-	Title = "Grab",
-	Icon = "download",
-	CornerRadius = UDim.new(0, 18),
-	Color = ColorSequence.new(Color3.fromHex("6C5CE7"), Color3.fromHex("8E7CFF")),
-	Draggable = true,
-})
+pcall(function()
+	Window:EditOpenButton({
+		Title = "Grab",
+		Icon = "download",
+		CornerRadius = UDim.new(0, 18),
+		Color = ColorSequence.new(Color3.fromHex("6C5CE7"), Color3.fromHex("8E7CFF")),
+		Draggable = true,
+	})
+end)
 
 local Tab = Window:Tab({ Title = "Dump", Icon = "download" })
 
-Tab:Paragraph({
+--==================== safe widget layer ====================
+local function safeSection(title)
+	if Tab.Section then
+		local ok = pcall(function() Tab:Section({ Title = title }) end)
+		if ok then return end
+	end
+	if Tab.Divider then pcall(function() Tab:Divider() end) end
+end
+
+local function safeParagraph(o)
+	local ok, res = pcall(function() return Tab:Paragraph(o) end)
+	if ok then return res end
+	warn("[GameGrabber] Paragraph failed: " .. tostring(res))
+	return nil
+end
+
+local function safeDropdown(o)
+	local ok, res = pcall(function() return Tab:Dropdown(o) end)
+	if ok then return res end
+	warn("[GameGrabber] Dropdown failed: " .. tostring(res))
+	return nil
+end
+
+local function safeToggle(o)
+	local ok, res = pcall(function() return Tab:Toggle(o) end)
+	if ok then return res end
+	warn("[GameGrabber] Toggle failed: " .. tostring(res))
+	return nil
+end
+
+local function safeInput(o)
+	local ok, res = pcall(function() return Tab:Input(o) end)
+	if ok then return res end
+	warn("[GameGrabber] Input failed: " .. tostring(res))
+	return nil
+end
+
+local function safeButton(o)
+	local ok, res = pcall(function() return Tab:Button(o) end)
+	if ok then return res end
+	warn("[GameGrabber] Button failed: " .. tostring(res))
+	return nil
+end
+
+--==================== ui build ====================
+safeParagraph({
 	Title = "GameGrabber",
 	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script with a header, validates the result, then mirrors it to litterbox. Client side only: anything living purely on the server is only present if it leaked into nil or was already loaded.",
 })
@@ -666,24 +713,26 @@ Tab:Paragraph({
 do
 	local ok, obj = pcall(function() return Tab:ProgressBar({ Title = "Progress", Value = 0, Max = 100 }) end)
 	if ok and obj then
-		local statusPara = Tab:Paragraph({ Title = "Status", Desc = "idle" })
+		local statusPara = safeParagraph({ Title = "Status", Desc = "idle" })
 		barSet = function(f, txt)
 			pcall(function() obj:Set(f * 100) end)
-			pcall(function() statusPara:SetDesc(txt or "") end)
+			if statusPara and statusPara.SetDesc then pcall(function() statusPara:SetDesc(txt or "") end)
+			elseif statusPara and statusPara.Set then pcall(function() statusPara:Set(txt or "") end) end
 		end
 	else
-		local p = Tab:Paragraph({ Title = "Status", Desc = "" })
+		local p = safeParagraph({ Title = "Status", Desc = "" })
 		barSet = function(f, txt)
 			local n = math.floor(f * 16)
 			local s = string.rep("#", n) .. string.rep("-", 16 - n) .. ("  %d%%"):format(math.floor(f * 100))
-			pcall(function() p:SetDesc(s .. "\n" .. (txt or "")) end)
+			if p and p.SetDesc then pcall(function() p:SetDesc(s .. "\n" .. (txt or "")) end)
+			elseif p and p.Set then pcall(function() p:Set(s .. "\n" .. (txt or "")) end) end
 		end
 	end
 end
 
-Tab:Section({ Title = "Pacing" })
+safeSection("Pacing")
 
-Tab:Dropdown({
+safeDropdown({
 	Title = "Intensity",
 	Desc = "gentle keeps the game playable, fast finishes sooner",
 	Values = { "gentle", "balanced", "fast" },
@@ -696,16 +745,16 @@ Tab:Dropdown({
 	end,
 })
 
-Tab:Section({ Title = "Header" })
+safeSection("Header")
 
-Tab:Toggle({
+safeToggle({
 	Title = "Stamp every script",
 	Desc = "Prepends the header to each script source",
 	Value = true,
 	Callback = function(v) markEnabled = v end,
 })
 
-Tab:Input({
+safeInput({
 	Title = "Credit",
 	Placeholder = "github.com/you/tool.lua",
 	Value = markText,
@@ -714,9 +763,9 @@ Tab:Input({
 	end,
 })
 
-Tab:Section({ Title = "Options" })
+safeSection("Options")
 
-Tab:Dropdown({
+safeDropdown({
 	Title = "Link lifetime",
 	Desc = "how long the link stays alive",
 	Values = { "1h", "12h", "24h", "72h" },
@@ -724,37 +773,37 @@ Tab:Dropdown({
 	Callback = function(v) expiry = v end,
 })
 
-Tab:Toggle({
+safeToggle({
 	Title = "Include nil instances",
 	Desc = "server objects that leaked into nil, often server scripts",
 	Value = true,
 	Callback = function(v) wantNil = v end,
 })
 
-Tab:Toggle({
+safeToggle({
 	Title = "Include loaded modules",
 	Desc = "ModuleScripts currently loaded in memory",
 	Value = true,
 	Callback = function(v) wantModules = v end,
 })
 
-Tab:Toggle({
+safeToggle({
 	Title = "Anchor all parts",
 	Desc = "stops the map collapsing when you open it",
 	Value = false,
 	Callback = function(v) forceAnchor = v end,
 })
 
-Tab:Toggle({
+safeToggle({
 	Title = "Export only",
 	Desc = "skip the upload, save to the workspace folder",
 	Value = false,
 	Callback = function(v) exportOnly = v end,
 })
 
-Tab:Section({ Title = "Run" })
+safeSection("Run")
 
-Tab:Button({
+safeButton({
 	Title = "Start",
 	Desc = "dump everything and get a link",
 	Icon = "upload",
@@ -834,15 +883,15 @@ Tab:Button({
 	end,
 })
 
-Tab:Section({ Title = "Result" })
+safeSection("Result")
 
-linkBox = Tab:Input({
+linkBox = safeInput({
 	Title = "Download link",
 	Placeholder = "appears here",
 	Value = "",
 })
 
-reportPara = Tab:Paragraph({
+reportPara = safeParagraph({
 	Title = "Report",
 	Desc = "no dump yet",
 })
@@ -867,7 +916,7 @@ do
 	end
 end
 
-Tab:Button({
+safeButton({
 	Title = "Copy link",
 	Desc = "copy the last link to the clipboard",
 	Icon = "copy",
@@ -882,10 +931,10 @@ Tab:Button({
 	end,
 })
 
-Tab:Paragraph({
+safeParagraph({
 	Title = "Notes",
 	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap.",
 })
 
-Window:SelectTab(1)
+pcall(function() Window:SelectTab(1) end)
 notify("Ready", "options set, hit Start", "green")
