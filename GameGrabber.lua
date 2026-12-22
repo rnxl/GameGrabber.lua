@@ -432,4 +432,364 @@ local function validateXML(xml)
 	if pOpen ~= open then errs[#errs + 1] = ("%d item(s) without properties"):format(open - pOpen) end
 
 	local cOpen, cClose = 0, 0
-	for _ in xml:gmatch("<!%[CDATA%[") do c
+	for _ in xml:gmatch("<!%[CDATA%[") do cOpen = cOpen + 1 end
+	for _ in xml:gmatch("%]%]>") do cClose = cClose + 1 end
+	if cOpen ~= cClose then errs[#errs + 1] = ("unbalanced cdata %d/%d"):format(cOpen, cClose) end
+
+	local seen, dupes, emptyClass = {}, 0, 0
+	for r in xml:gmatch('referent="([^"]+)"') do
+		if seen[r] then dupes = dupes + 1 else seen[r] = true end
+	end
+	if dupes > 0 then errs[#errs + 1] = ("%d duplicate referent(s)"):format(dupes) end
+	for cls in xml:gmatch('<Item class="([^"]*)"') do
+		if cls == "" then emptyClass = emptyClass + 1 end
+	end
+	if emptyClass > 0 then errs[#errs + 1] = ("%d item(s) with empty class"):format(emptyClass) end
+
+	local dangling = 0
+	for target in xml:gmatch('<Ref name="[^"]+">([^<]+)</Ref>') do
+		if not seen[target] then dangling = dangling + 1 end
+	end
+	if dangling > 0 then notes[#notes + 1] = ("%d ref(s) point outside the dump"):format(dangling) end
+
+	if #xml > MAX_BYTES then errs[#errs + 1] = ("payload %s over hard cap"):format(human(#xml)) end
+
+	return errs, notes
+end
+
+--==================== export ====================
+local function dumpName()
+	return ("GameGrabber_%d_%d.rbxlx"):format(game.PlaceId, os.time())
+end
+
+local function trySaveInstance(path)
+	local saver = rawget(_G, "saveinstance") or (syn and syn.saveinstance)
+	if not saver then return false end
+	local full = {
+		FileName = path, SavePlayers = true, IsolatePlayers = false,
+		MaxSize = 1024 * 1024 * 1024, MaxThreads = 8, ShowStatus = false,
+		SafeMode = false, IgnoreSpecialProperties = false, IgnoreDefaultProps = false,
+		ScriptMode = "Decompile",
+	}
+	if pcall(saver, full) then return true end
+	if pcall(saver, { FileName = path, SavePlayers = true, MaxSize = 1024 * 1024 * 1024 }) then return true end
+	if pcall(saver, path) then return true end
+	return false
+end
+
+local function exportGame()
+	local path = "GameGrabber_" .. os.time() .. math.random(1000, 9999) .. ".rbxlx"
+	local hasFiles = writefile and isfile and readfile
+
+	if hasFiles and trySaveInstance(path) then
+		local stable, last, waited = 0, -1, 0
+		while waited < 600 do
+			task.wait(0.2)
+			waited = waited + 0.2
+			if isfile(path) then
+				local sz = getfilesize and getfilesize(path) or 0
+				if sz == last then stable = stable + 1 else stable = 0 end
+				last = sz
+				progress(math.min(0.9, 0.1 + (sz / (sz + 40 * 1048576)) * 0.8), ("saveinstance  ·  %s"):format(human(sz)))
+				if stable >= 6 and sz > 0 then break end
+			end
+		end
+		if isfile(path) and (getfilesize and getfilesize(path) or 1) > 0 then
+			local data = readfile(path)
+			pcall(delfile, path)
+			return data, "saveinstance"
+		end
+		pcall(delfile, path)
+	end
+
+	local xml = buildXML()
+	progress(0.92, ("serialized %s"):format(human(#xml)))
+	return xml, "manual"
+end
+
+--==================== upload ====================
+local BOUNDARY_POOL = { "----WebKitFormBoundary", "----GeckoFormBoundary", "----FormBoundary", "----boundary" }
+
+local function randomToken(n)
+	local chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	local t = {}
+	for i = 1, n do
+		local p = math.random(1, #chars)
+		t[i] = chars:sub(p, p)
+	end
+	return table.concat(t)
+end
+
+local function upload(data)
+	local boundary = BOUNDARY_POOL[math.random(1, #BOUNDARY_POOL)] .. randomToken(math.random(14, 22))
+	local body = table.concat({
+		"--", boundary, "\r\n",
+		'Content-Disposition: form-data; name="reqtype"', "\r\n\r\n",
+		"fileupload", "\r\n",
+		"--", boundary, "\r\n",
+		'Content-Disposition: form-data; name="time"', "\r\n\r\n",
+		expiry, "\r\n",
+		"--", boundary, "\r\n",
+		'Content-Disposition: form-data; name="fileToUpload"; filename="', dumpName(), '"', "\r\n",
+		"Content-Type: application/octet-stream", "\r\n\r\n",
+		data, "\r\n",
+		"--", boundary, "--", "\r\n",
+	})
+
+	task.wait(math.random(100, 400) / 1000)
+
+	local ticker = task.spawn(function()
+		local t = 0
+		while busy do
+			t = t + 0.1
+			progress(math.min(0.97, 0.93 + (t / (t + 25)) * 0.06), ("uploading %s..."):format(human(#data)))
+			task.wait(0.1)
+		end
+	end)
+
+	local code, res = httpPost(
+		"https://litterbox.catbox.moe/resources/internals/api.php",
+		body,
+		{
+			["Content-Type"] = "multipart/form-data; boundary=" .. boundary,
+			["User-Agent"] = UA,
+			["Accept"] = "*/*",
+			["Origin"] = "https://litterbox.catbox.moe",
+			["Referer"] = "https://litterbox.catbox.moe/",
+		}
+	)
+	pcall(task.cancel, ticker)
+	if code ~= 200 or not res or not res:find("^https?://") then
+		return nil, ("HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 160))
+	end
+	return (res:gsub("%s+$", ""))
+end
+
+--==================== report ====================
+local function dropSummary()
+	local parts = {}
+	for t, n in pairs(stats.dropped) do parts[#parts + 1] = ("%s x%d"):format(t, n) end
+	table.sort(parts)
+	if #parts == 0 then return "nothing dropped" end
+	return table.concat(parts, ", ")
+end
+
+--==================== ui ====================
+local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(900, 700)
+local winW = math.clamp(vp.X * (isMobile and 0.94 or 0.62), 320, 620)
+local winH = math.clamp(vp.Y * (isMobile and 0.78 or 0.72), 300, 540)
+
+local Window = WindUI:CreateWindow({
+	Title = "GameGrabber",
+	Icon = "download",
+	Author = "rnxl",
+	Folder = "GameGrabber",
+	Size = UDim2.fromOffset(winW, winH),
+	Theme = "Dark",
+	Transparent = true,
+	HideSearchBar = isMobile,
+	SideBarWidth = isMobile and 132 or 190,
+})
+
+Window:EditOpenButton({
+	Title = "Grab",
+	Icon = "download",
+	CornerRadius = UDim.new(0, 18),
+	Color = ColorSequence.new(Color3.fromHex("6C5CE7"), Color3.fromHex("8E7CFF")),
+	Draggable = true,
+})
+
+local Tab = Window:Tab({ Title = "Dump", Icon = "download" })
+
+Tab:Paragraph({
+	Title = "GameGrabber",
+	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script with a header, validates the result, then mirrors it to litterbox. Client side only: anything living purely on the server is only present if it leaked into nil or was already loaded.",
+})
+
+do
+	local ok, obj = pcall(function() return Tab:ProgressBar({ Title = "Progress", Value = 0, Max = 100 }) end)
+	if ok and obj then
+		local statusPara = Tab:Paragraph({ Title = "Status", Desc = "idle" })
+		barSet = function(f, txt)
+			pcall(function() obj:Set(f * 100) end)
+			pcall(function() statusPara:SetDesc(txt or "") end)
+		end
+	else
+		local p = Tab:Paragraph({ Title = "Status", Desc = "" })
+		barSet = function(f, txt)
+			local n = math.floor(f * 16)
+			local s = string.rep("#", n) .. string.rep("-", 16 - n) .. ("  %d%%"):format(math.floor(f * 100))
+			pcall(function() p:SetDesc(s .. "\n" .. (txt or "")) end)
+		end
+	end
+end
+
+Tab:Section({ Title = "Header" })
+
+Tab:Toggle({
+	Title = "Stamp every script",
+	Desc = "Prepends the header to each script source",
+	Value = true,
+	Callback = function(v) markEnabled = v end,
+})
+
+Tab:Input({
+	Title = "Credit",
+	Placeholder = "github.com/you/tool.lua",
+	Value = markText,
+	Callback = function(v)
+		if v and v ~= "" then markText = v end
+	end,
+})
+
+Tab:Section({ Title = "Options" })
+
+Tab:Dropdown({
+	Title = "Link lifetime",
+	Desc = "how long the link stays alive",
+	Values = { "1h", "12h", "24h", "72h" },
+	Value = "24h",
+	Callback = function(v) expiry = v end,
+})
+
+Tab:Toggle({
+	Title = "Include nil instances",
+	Desc = "server objects that leaked into nil, often server scripts",
+	Value = true,
+	Callback = function(v) wantNil = v end,
+})
+
+Tab:Toggle({
+	Title = "Include loaded modules",
+	Desc = "ModuleScripts currently loaded in memory",
+	Value = true,
+	Callback = function(v) wantModules = v end,
+})
+
+Tab:Toggle({
+	Title = "Anchor all parts",
+	Desc = "stops the map collapsing when you open it",
+	Value = false,
+	Callback = function(v) forceAnchor = v end,
+})
+
+Tab:Toggle({
+	Title = "Export only",
+	Desc = "skip the upload, save to the workspace folder",
+	Value = false,
+	Callback = function(v) exportOnly = v end,
+})
+
+Tab:Section({ Title = "Run" })
+
+Tab:Button({
+	Title = "Start",
+	Desc = "dump everything and get a link",
+	Icon = "upload",
+	Callback = function()
+		if busy then return end
+		busy = true
+		progress(0.02, "starting...")
+		notify("Working", "dumping, this takes a while on big maps", "blue")
+
+		task.spawn(function()
+			local ok, data, method = pcall(exportGame)
+			if not ok or not data or #data < 300 then
+				busy = false
+				progress(0, "failed")
+				notify("Export failed", "could not read game data", "red")
+				return
+			end
+
+			local stamped = 0
+			if markEnabled and markText ~= "" then
+				local okw, marked, n = pcall(injectWatermark, data)
+				if okw and marked then
+					data, stamped = marked, (n or 0)
+				end
+			end
+			progress(0.94, "validating")
+
+			local errs, notes = validateXML(data)
+			local noteText = table.concat(notes, " · ")
+			if #errs > 0 then
+				busy = false
+				progress(0, "invalid")
+				pcall(function()
+					reportPara:SetDesc("failed: " .. table.concat(errs, " · "))
+				end)
+				notify("Validation failed", table.concat(errs, " · "), "red")
+				return
+			end
+
+			pcall(function()
+				reportPara:SetDesc(("kept %s · stamped %d · %s%s"):format(
+					human(#data), stamped, dropSummary(),
+					stats.truncated and " · truncated" or ""
+				) .. (noteText ~= "" and (" · " .. noteText) or ""))
+			end)
+
+			if exportOnly then
+				local name = dumpName()
+				local saved = writefile and pcall(writefile, name, data)
+				busy = false
+				progress(1, ("saved %s"):format(human(#data)))
+				if saved then
+					notify("Saved", ("%s via %s · %d stamped -> %s"):format(human(#data), method, stamped, name), "green")
+				else
+					notify("Save failed", "no writefile in this executor", "red")
+				end
+				return
+			end
+
+			local url, err = upload(data)
+			busy = false
+			if not url then
+				progress(0, "upload failed")
+				notify("Upload failed", err, "red")
+				return
+			end
+			lastLink = url
+			progress(1, "done")
+			pcall(function() linkBox:SetValue(url) end)
+			local copied = copy(url)
+			notify("Done", (copied and "link copied · " or "link ready · ") .. stamped .. " stamped · " .. url, "green")
+		end)
+	end,
+})
+
+Tab:Section({ Title = "Result" })
+
+linkBox = Tab:Input({
+	Title = "Download link",
+	Placeholder = "appears here",
+	Value = "",
+})
+
+reportPara = Tab:Paragraph({
+	Title = "Report",
+	Desc = "no dump yet",
+})
+
+Tab:Button({
+	Title = "Copy link",
+	Desc = "copy the last link to the clipboard",
+	Icon = "copy",
+	Callback = function()
+		if lastLink == "" then
+			notify("Nothing yet", "run a dump first", "orange")
+		elseif copy(lastLink) then
+			notify("Copied", lastLink, "green")
+		else
+			notify("No clipboard", "long-press the link field to copy manually", "orange")
+		end
+	end,
+})
+
+Tab:Paragraph({
+	Title = "Notes",
+	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap.",
+})
+
+Window:SelectTab(1)
+notify("Ready", "options set, hit Start", "green")
