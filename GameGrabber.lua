@@ -43,6 +43,24 @@ local TAIL_RESERVE = 2 * 1024 * 1024
 local SOFT_LIMIT = MAX_BYTES - TAIL_RESERVE
 local MAX_PROP_BYTES = 8 * 1024 * 1024
 
+--==================== pacing ====================
+-- how much wall time we burn before handing a frame back to the game
+local INTENSITY = {
+	gentle = { budget = 0.004, threads = 2 },
+	balanced = { budget = 0.010, threads = 4 },
+	fast = { budget = 0.025, threads = 8 },
+}
+local intensity = "balanced"
+local yieldBudget = INTENSITY.balanced.budget
+local lastYield = os.clock()
+
+local function breathe()
+	if os.clock() - lastYield >= yieldBudget then
+		task.wait()
+		lastYield = os.clock()
+	end
+end
+
 local stats
 local function resetStats()
 	stats = { dropped = {}, failedRead = 0, refMiss = 0, truncated = false, emitted = 0 }
@@ -70,6 +88,11 @@ local function finite(n)
 	if n == -math.huge then return -1e12 end
 	return n
 end
+
+-- shared getters, avoids allocating a closure per property read
+local function readProp(o, k) return o[k] end
+local function readChildren(o) return o:GetChildren() end
+local function readProps(o) return o:GetProperties() end
 
 local function notify(t, c, color)
 	pcall(function()
@@ -126,7 +149,6 @@ end
 --==================== buffer ====================
 local refMap, emitted, buffer, bytes, refId = {}, {}, {}, 0, 0
 
--- content push: refuses once the soft budget is spent
 local function push(s)
 	if stats.truncated or bytes >= SOFT_LIMIT then
 		stats.truncated = true
@@ -137,22 +159,19 @@ local function push(s)
 	return true
 end
 
--- structural push: always lands, covered by the tail reserve
 local function pushHard(s)
 	buffer[#buffer + 1] = s
 	bytes = bytes + #s
 end
 
---==================== refs ====================
--- assign once, never overwrite
-local function assignRefs(inst, depth)
-	if refMap[inst] or depth > 32 then return end
+-- referents are handed out on demand, no separate walk
+local function refFor(inst)
+	local r = refMap[inst]
+	if r then return r end
 	refId = refId + 1
-	refMap[inst] = "RBX" .. refId
-	local ok, kids = pcall(function() return inst:GetChildren() end)
-	if ok and kids then
-		for _, k in ipairs(kids) do assignRefs(k, depth + 1) end
-	end
+	r = "RBX" .. refId
+	refMap[inst] = r
+	return r
 end
 
 --==================== serializer ====================
@@ -166,6 +185,22 @@ local INT_PROPS = {
 	ZIndex = true, LayoutOrder = true, BorderSizePixel = true, TextSize = true,
 	MaxVisibleGraphemes = true, Rotation = true, SliceScale = true,
 }
+
+-- property lists are identical for every instance of a class, so cache them
+local propCache = {}
+
+local function namesFor(inst)
+	local cls = inst.ClassName
+	local cached = propCache[cls]
+	if cached ~= nil then return cached or nil end
+	local ok, list = pcall(readProps, inst)
+	if ok and type(list) == "table" then
+		propCache[cls] = list
+		return list
+	end
+	propCache[cls] = false
+	return nil
+end
 
 local function tag(out, kind, prop, body)
 	out[#out + 1] = "<" .. kind .. ' name="' .. prop .. '">' .. body .. "</" .. kind .. ">"
@@ -261,8 +296,7 @@ local function emitProp(out, inst, prop, v)
 		local s = tostring(v)
 		if s ~= "" then tag(out, "Content", prop, "<url>" .. esc(s) .. "</url>") end
 	elseif t == "Instance" then
-		local r = refMap[v]
-		if r then tag(out, "Ref", prop, r) else stats.refMiss = stats.refMiss + 1 end
+		tag(out, "Ref", prop, refFor(v))
 	else
 		recordDrop(t)
 	end
@@ -282,12 +316,15 @@ local CURATED = {
 }
 
 local function serializeProps(inst, out)
-	local ok, names = pcall(function() return inst:GetProperties() end)
-	if ok and type(names) == "table" then
+	local names = namesFor(inst)
+	if names then
+		local n = 0
 		for _, prop in ipairs(names) do
 			if stats.truncated then break end
 			if not SKIP_PROPS[prop] then
-				local okv, v = pcall(function() return inst[prop] end)
+				n = n + 1
+				if n % 8 == 0 then breathe() end
+				local okv, v = pcall(readProp, inst, prop)
 				if okv then
 					if v ~= nil then
 						if forceAnchor and prop == "Anchored" then v = true end
@@ -303,7 +340,7 @@ local function serializeProps(inst, out)
 	for class, props in pairs(CURATED) do
 		if inst:IsA(class) then
 			for _, prop in ipairs(props) do
-				local okv, v = pcall(function() return inst[prop] end)
+				local okv, v = pcall(readProp, inst, prop)
 				if okv and v ~= nil then
 					if forceAnchor and prop == "Anchored" then v = true end
 					pcall(emitProp, out, inst, prop, v)
@@ -315,12 +352,9 @@ end
 
 local function dumpRoot(inst, depth)
 	if stats.truncated or depth > 32 then return end
-	local ref = refMap[inst]
-	if not ref then
-		refId = refId + 1
-		ref = "RBX" .. refId
-		refMap[inst] = ref
-	end
+	breathe()
+
+	local ref = refFor(inst)
 	emitted[inst] = true
 	stats.emitted = stats.emitted + 1
 
@@ -331,7 +365,7 @@ local function dumpRoot(inst, depth)
 	pushHard(table.concat(out))
 	pushHard("</Properties>")
 
-	local ok, kids = pcall(function() return inst:GetChildren() end)
+	local ok, kids = pcall(readChildren, inst)
 	if ok and kids then
 		for _, k in ipairs(kids) do
 			if stats.truncated then break end
@@ -391,7 +425,6 @@ local function buildXML()
 	resetStats()
 
 	local roots = collectRoots()
-	for _, r in ipairs(roots) do pcall(assignRefs, r, 0) end
 
 	pushHard('<?xml version="1.0" encoding="utf-8"?>')
 	pushHard('<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">')
@@ -404,6 +437,7 @@ local function buildXML()
 		if i % 2 == 0 or i == total then
 			progress(0.15 + 0.75 * (i / math.max(total, 1)), ("serializing %d/%d  ·  %s"):format(i, total, human(bytes)))
 		end
+		breathe()
 	end
 	pushHard("</roblox>")
 
@@ -415,25 +449,40 @@ end
 --==================== validation ====================
 local function validateXML(xml)
 	local errs, notes = {}, {}
-	if not xml:find("^%s*<?xml") and not xml:find("^%s*<roblox") then
-		return { "not an xml document" }, notes
+	if #xml > MAX_BYTES then errs[#errs + 1] = ("payload %s over hard cap"):format(human(#xml)) end
+
+	if xml:sub(1, 8) == "<roblox!" then
+		notes[#notes + 1] = "binary payload, xml checks skipped"
+		return errs, notes
 	end
-	if not xml:match("</roblox>%s*$") then errs[#errs + 1] = "missing closing root tag" end
 
-	local open, close = 0, 0
-	for _ in xml:gmatch("<Item ") do open = open + 1 end
-	for _ in xml:gmatch("</Item>") do close = close + 1 end
-	if open ~= close then errs[#errs + 1] = ("unbalanced item tags %d/%d"):format(open, close) end
+	local head = xml:sub(1, 64)
+	if not head:match("^%s*<") then
+		return { ("payload is not xml, starts %q"):format(head:gsub("%c", " ")) }, notes
+	end
+	if not xml:find("<roblox", 1, true) then
+		errs[#errs + 1] = "no roblox root element"
+	end
+	if not xml:match("</roblox>%s*$") then
+		errs[#errs + 1] = "missing closing root tag"
+	end
 
-	local pOpen, pClose = 0, 0
-	for _ in xml:gmatch("<Properties>") do pOpen = pOpen + 1 end
-	for _ in xml:gmatch("</Properties>") do pClose = pClose + 1 end
-	if pOpen ~= pClose then errs[#errs + 1] = ("unbalanced property tags %d/%d"):format(pOpen, pClose) end
-	if pOpen ~= open then errs[#errs + 1] = ("%d item(s) without properties"):format(open - pOpen) end
+	local openItem, closeItem, openProp, closeProp = 0, 0, 0, 0
+	for slash, name in xml:gmatch("<(/?)%s*(%a+)") do
+		if name == "Item" then
+			if slash == "/" then closeItem = closeItem + 1 else openItem = openItem + 1 end
+		elseif name == "Properties" then
+			if slash == "/" then closeProp = closeProp + 1 else openProp = openProp + 1 end
+		end
+	end
+	if openItem ~= closeItem then errs[#errs + 1] = ("unbalanced item tags %d/%d"):format(openItem, closeItem) end
+	if openProp ~= closeProp then errs[#errs + 1] = ("unbalanced property tags %d/%d"):format(openProp, closeProp) end
+	if openProp ~= openItem then errs[#errs + 1] = ("%d item(s) without properties"):format(openItem - openProp) end
 
 	local cOpen, cClose = 0, 0
-	for _ in xml:gmatch("<!%[CDATA%[") do cOpen = cOpen + 1 end
-	for _ in xml:gmatch("%]%]>") do cClose = cClose + 1 end
+	for m in xml:gmatch("<!%[CDATA%[|%]%]>") do
+		if m == "<![CDATA[" then cOpen = cOpen + 1 else cClose = cClose + 1 end
+	end
 	if cOpen ~= cClose then errs[#errs + 1] = ("unbalanced cdata %d/%d"):format(cOpen, cClose) end
 
 	local seen, dupes, emptyClass = {}, 0, 0
@@ -452,8 +501,6 @@ local function validateXML(xml)
 	end
 	if dangling > 0 then notes[#notes + 1] = ("%d ref(s) point outside the dump"):format(dangling) end
 
-	if #xml > MAX_BYTES then errs[#errs + 1] = ("payload %s over hard cap"):format(human(#xml)) end
-
 	return errs, notes
 end
 
@@ -465,14 +512,15 @@ end
 local function trySaveInstance(path)
 	local saver = rawget(_G, "saveinstance") or (syn and syn.saveinstance)
 	if not saver then return false end
+	local threads = (INTENSITY[intensity] or INTENSITY.balanced).threads
 	local full = {
 		FileName = path, SavePlayers = true, IsolatePlayers = false,
-		MaxSize = 1024 * 1024 * 1024, MaxThreads = 8, ShowStatus = false,
+		MaxSize = 1024 * 1024 * 1024, MaxThreads = threads, ShowStatus = false,
 		SafeMode = false, IgnoreSpecialProperties = false, IgnoreDefaultProps = false,
 		ScriptMode = "Decompile",
 	}
 	if pcall(saver, full) then return true end
-	if pcall(saver, { FileName = path, SavePlayers = true, MaxSize = 1024 * 1024 * 1024 }) then return true end
+	if pcall(saver, { FileName = path, SavePlayers = true, MaxSize = 1024 * 1024 * 1024, MaxThreads = threads }) then return true end
 	if pcall(saver, path) then return true end
 	return false
 end
@@ -579,6 +627,8 @@ local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or V
 local winW = math.clamp(vp.X * (isMobile and 0.94 or 0.62), 320, 620)
 local winH = math.clamp(vp.Y * (isMobile and 0.78 or 0.72), 300, 540)
 
+local linkBox, reportPara
+
 local Window = WindUI:CreateWindow({
 	Title = "GameGrabber",
 	Icon = "download",
@@ -623,6 +673,21 @@ do
 		end
 	end
 end
+
+Tab:Section({ Title = "Pacing" })
+
+Tab:Dropdown({
+	Title = "Intensity",
+	Desc = "gentle keeps the game playable, fast finishes sooner",
+	Values = { "gentle", "balanced", "fast" },
+	Value = "balanced",
+	Callback = function(v)
+		if INTENSITY[v] then
+			intensity = v
+			yieldBudget = INTENSITY[v].budget
+		end
+	end,
+})
 
 Tab:Section({ Title = "Header" })
 
@@ -689,6 +754,7 @@ Tab:Button({
 	Callback = function()
 		if busy then return end
 		busy = true
+		lastYield = os.clock()
 		progress(0.02, "starting...")
 		notify("Working", "dumping, this takes a while on big maps", "blue")
 
@@ -709,6 +775,7 @@ Tab:Button({
 				end
 			end
 			progress(0.94, "validating")
+			task.wait()
 
 			local errs, notes = validateXML(data)
 			local noteText = table.concat(notes, " · ")
@@ -721,6 +788,7 @@ Tab:Button({
 				notify("Validation failed", table.concat(errs, " · "), "red")
 				return
 			end
+			task.wait()
 
 			pcall(function()
 				reportPara:SetDesc(("kept %s · stamped %d · %s%s"):format(
