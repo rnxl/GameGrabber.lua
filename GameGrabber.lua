@@ -5,22 +5,26 @@
 
 	execute in-game. mobile + pc.
 
-	This revision:
-	- Service filter: any Instance that is a service not in the place-content
-	  whitelist (UserGameSettings, UserInputService, GuiService, VRService,
-	  CoreGui, StudioService, MessageBusService, ...) is skipped. This is what
-	  caused "UserGameSettings cannot be parented to Game" — getinstances()
-	  was walking client-only services and emitting them as root-level items.
-	  Studio only accepts place-valid services as children of Game.
-	- CoreGui removed from SERVICES whitelist (client-only; Studio rejects it).
-	- ServerStorage and ServerScriptService added to the whitelist (empty on
-	  client, harmless, valid place roots).
-	- Detection is three-layered: whitelist set, explicit NEVER_SERIALIZE_CLASSES
-	  denylist, and game:FindService(cls) == inst as a general service detector.
-	- Skipped services are counted in stats.skippedService and surfaced in the
-	  report line.
-	- Everything else (Bone parent check, referent pre-pass, linear validator,
-	  asset capture, zip packaging, host size gates, full teardown) unchanged.
+	This revision fixes four reported issues:
+	1. Asset accounting: assetsSaved now means "actually written to disk"; new
+	   stats.assetsFetched counts successful downloads (even when writefile is
+	   missing), stats.assetsInvalid counts responses that failed validation.
+	   The report reads "assets N written, M fetched (not written), K invalid,
+	   L failed, J skipped / T found" with zero buckets omitted.
+	2. saveinstance verification: trySaveInstance no longer trusts pcall's
+	   boolean. It waits up to 3 s for the file to appear and be non-empty via
+	   isfile/getfilesize after each attempt, cleans up partial files, and only
+	   returns true when a real file exists. exportGame's post-save wait loop
+	   was shortened from 120 s to 12 s because the file is already verified.
+	3. Size doc: the Notes paragraph said "400 MB hard cap" while MAX_BYTES is
+	   2 GB. Both the Notes paragraph and any other mention now say 2 GB, and
+	   the constants section is the single source of truth.
+	4. Asset validation: every downloaded payload is checked before write.
+	   HTML/Cloudflare error pages, JSON error responses, and wrong-magic bytes
+	   are rejected. Images must start with PNG/JPG/GIF/KTX2 magic, meshes with
+	   FMD/fmd or gzip or version-prefixed text, sounds with OggS/ID3/RIFF.
+	   "other" kind accepts > 256 bytes only if not an error page. assetIdsIn
+	   now rejects id "0" and dedupes within a string.
 ]]
 
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -75,15 +79,16 @@ local lastLink = ""
 local markEnabled = true
 local markText = "github.com/rnxl/GameGrabber.lua"
 
-local MAX_BYTES = 2 * 1024 * 1024 * 1024
+-- single source of truth for caps
+local MAX_BYTES = 2 * 1024 * 1024 * 1024         -- 2 GB hard cap on XML payload
 local TAIL_RESERVE = 2 * 1024 * 1024
 local SOFT_LIMIT = MAX_BYTES - TAIL_RESERVE
 local MAX_PROP_BYTES = 8 * 1024 * 1024
 
 local MAX_ASSET_COUNT = 10000
-local MAX_ASSET_BYTES = 256 * 1024 * 1024
-local MAX_ASSET_TOTAL = 1024 * 1024 * 1024
-local PACKAGE_LIMIT = 2 * 1024 * 1024 * 1024
+local MAX_ASSET_BYTES = 256 * 1024 * 1024        -- 256 MB per asset
+local MAX_ASSET_TOTAL = 1024 * 1024 * 1024       -- 1 GB total assets
+local PACKAGE_LIMIT = 2 * 1024 * 1024 * 1024     -- 2 GB package
 
 --==================== pacing ====================
 local INTENSITY = {
@@ -112,7 +117,13 @@ local function resetStats()
 	stats = {
 		dropped = {}, failedRead = 0, refMiss = 0, truncated = false, emitted = 0, skippedBone = 0,
 		openItem = 0, closeItem = 0, openProp = 0, closeProp = 0,
-		assetsFound = 0, assetsSaved = 0, assetsFailed = 0, assetsSkipped = 0, assetsBytes = 0,
+		assetsFound = 0,
+		assetsSaved = 0,     -- written to disk
+		assetsFetched = 0,   -- downloaded successfully (>= assetsSaved)
+		assetsInvalid = 0,   -- downloaded but failed validation
+		assetsFailed = 0,    -- download failed
+		assetsSkipped = 0,   -- skipped for count/total/large reasons
+		assetsBytes = 0,
 		skippedService = 0,
 	}
 	skippedBones = {}
@@ -335,9 +346,6 @@ do
 end
 
 --==================== service whitelist / denylist ====================
--- Only services that are valid place roots are emitted as root items.
--- Client-only services (UserGameSettings, UserInputService, CoreGui, ...)
--- are rejected by Studio with "Invalid parent for Service" if present.
 local SERVICES = {
 	"Workspace", "Lighting", "ReplicatedFirst", "ReplicatedStorage", "StarterGui",
 	"StarterPack", "StarterPlayer", "SoundService", "MaterialService", "Teams",
@@ -403,10 +411,21 @@ local function isNonPlaceService(inst)
 end
 
 --==================== asset collection ====================
+-- reject id "0" (Roblox uses it as "no asset") and dedupe within one string
 local function assetIdsIn(s)
-	local ids = {}
-	for id in s:gmatch("rbxassetid://(%d+)") do ids[#ids + 1] = id end
-	for id in s:gmatch("[%?&]id=(%d+)") do ids[#ids + 1] = id end
+	local ids, seen = {}, {}
+	for id in s:gmatch("rbxassetid://(%d+)") do
+		if id ~= "0" and not seen[id] then
+			seen[id] = true
+			ids[#ids + 1] = id
+		end
+	end
+	for id in s:gmatch("[%?&]id=(%d+)") do
+		if id ~= "0" and not seen[id] then
+			seen[id] = true
+			ids[#ids + 1] = id
+		end
+	end
 	return ids
 end
 
@@ -511,6 +530,62 @@ local function scanInstanceAssets(inst)
 	end
 end
 
+--==================== asset validation ====================
+-- Rejects HTML / JSON error pages and wrong-magic bytes before write.
+local function looksLikeErrorPage(data)
+	if #data < 64 then return true end
+	local head = data:sub(1, 256)
+	if head:find("<html", 1, true) or head:find("<!DOCTYPE", 1, true) or head:find("<!doctype", 1, true) then
+		return true
+	end
+	if head:find("Cloudflare", 1, true) or head:find("<title>", 1, true) then return true end
+	if head:sub(1, 1) == "{" and (head:find('"error"', 1, true) or head:find('"message"', 1, true) or head:find('"status"', 1, true)) then
+		return true
+	end
+	return false
+end
+
+local function validateAssetBytes(data, kind)
+	if type(data) ~= "string" or #data == 0 then return false, "empty" end
+	if looksLikeErrorPage(data) then return false, "error page" end
+
+	if kind == "image" then
+		local h4 = data:sub(1, 4)
+		if h4 == "\137PNG" then return true end
+		if data:sub(1, 3) == "\255\216\255" then return true end
+		if h4 == "GIF8" then return true end
+		if h4 == "\171KTX" then return true end
+		return false, "not an image"
+	end
+
+	if kind == "mesh" then
+		local h3 = data:sub(1, 3)
+		if h3 == "FMD" or h3 == "fmd" then return true end
+		if data:sub(1, 2) == "\31\139" then return true end
+		if data:find("version", 1, true) and data:find("mesh", 1, true) then return true end
+		return false, "not a mesh"
+	end
+
+	if kind == "sound" then
+		local h4 = data:sub(1, 4)
+		if h4 == "OggS" then return true end
+		if data:sub(1, 3) == "ID3" or data:sub(1, 2) == "\255\251" then return true end
+		if h4 == "RIFF" then return true end
+		return false, "not a sound"
+	end
+
+	if kind == "animation" then
+		if data:sub(1, 2) == "\31\139" then return true end
+		if data:sub(1, 2) == "<r" then return true end
+		if #data > 256 then return true end
+		return false, "too small"
+	end
+
+	-- other: accept anything non-error above 256 bytes
+	if #data > 256 then return true end
+	return false, "too small"
+end
+
 --==================== bone validity + emittability ====================
 local function isValidBoneParent(inst)
 	local ok, p = pcall(function() return inst.Parent end)
@@ -524,7 +599,6 @@ local function isEmittable(inst)
 	local ok, cls = pcall(function() return inst.ClassName end)
 	if not ok or not cls then return false end
 
-	-- client-only services are never valid place content
 	if isNonPlaceService(inst) then
 		if not skippedServices[inst] then
 			skippedServices[inst] = true
@@ -615,8 +689,8 @@ local function detectExt(data, kind)
 	if head:sub(1, 4) == "GIF8" then return "gif" end
 	if head:sub(1, 4) == "\171KTX" then return "ktx2" end
 	if head:sub(1, 2) == "\31\139" then return "gz" end
-	if head:sub(1, 1) == "<" then return "xml" end
 	if head:sub(1, 3) == "FMD" or head:sub(1, 3) == "fmd" then return "fmd" end
+	if head:sub(1, 1) == "<" then return "xml" end
 	if data:find("version", 1, true) and data:find("mesh", 1, true) then return "mesh" end
 	if kind == "mesh" then return "fmd" end
 	if kind == "image" then return "png" end
@@ -699,7 +773,7 @@ local function downloadAssets()
 		ensureFolder(dir .. "/assets")
 	end
 
-	local saved, failed, skipped, totalBytes = 0, 0, 0, 0
+	local written, fetched, invalid, failed, skipped, totalBytes = 0, 0, 0, 0, 0, 0
 	local processed = 0
 
 	for i, id in ipairs(assetOrder) do
@@ -715,10 +789,18 @@ local function downloadAssets()
 			else
 				local data, src = fetchAssetBytes(id, a.kind)
 				if data and #data > 0 then
-					if #data > MAX_ASSET_BYTES then
+					local okv, verr = validateAssetBytes(data, a.kind)
+					if not okv then
+						a.status = "invalid"
+						a.err = tostring(verr or "validation failed")
+						a.bytes = #data
+						invalid = invalid + 1
+					elseif #data > MAX_ASSET_BYTES then
 						a.status = "skipped-large"
+						a.bytes = #data
 						skipped = skipped + 1
 					else
+						fetched = fetched + 1
 						totalBytes = totalBytes + #data
 						a.bytes = #data
 						a.url = tostring(src or "")
@@ -729,15 +811,13 @@ local function downloadAssets()
 							if okw then
 								a.file = rel
 								a.status = "ok"
-								saved = saved + 1
+								written = written + 1
 							else
 								a.status = "write-failed"
 								a.err = "writefile failed"
-								failed = failed + 1
 							end
 						else
 							a.status = "no-writefile"
-							saved = saved + 1
 						end
 					end
 				else
@@ -751,13 +831,17 @@ local function downloadAssets()
 		processed = processed + 1
 		if processed % 2 == 0 or processed == total then
 			progress(0.945 + 0.030 * (processed / math.max(total, 1)),
-				("assets %d/%d  ·  %s"):format(processed, total, human(totalBytes)))
+				("assets %d/%d  ·  %d written, %d fetched, %d invalid, %d failed  ·  %s"):format(
+					processed, total, written, fetched, invalid, failed, human(totalBytes)
+				))
 		end
 		breathe()
 		if processed % 8 == 0 then task.wait(0.05) end
 	end
 
-	stats.assetsSaved = saved
+	stats.assetsSaved = written
+	stats.assetsFetched = fetched
+	stats.assetsInvalid = invalid
 	stats.assetsFailed = failed
 	stats.assetsSkipped = skipped
 	stats.assetsBytes = totalBytes
@@ -787,7 +871,9 @@ local function buildManifestTable()
 		gameName = tostring(game.Name),
 		generatedAt = os.date("%Y-%m-%d %H:%M:%S"),
 		total = #list,
-		saved = stats.assetsSaved or 0,
+		written = stats.assetsSaved or 0,
+		fetched = stats.assetsFetched or 0,
+		invalid = stats.assetsInvalid or 0,
 		failed = stats.assetsFailed or 0,
 		skipped = stats.assetsSkipped or 0,
 		bytes = stats.assetsBytes or 0,
@@ -1397,19 +1483,58 @@ local function zipName()
 	return ("GameGrabber_%d_%d.zip"):format(game.PlaceId, os.time())
 end
 
+-- saveinstance verification: trust file presence, not pcall's boolean.
 local function trySaveInstance(path)
 	local saver = rawget(_G, "saveinstance") or (syn and syn.saveinstance)
 	if not saver then return false end
 	local threads = (INTENSITY[intensity] or INTENSITY.balanced).threads
-	local full = {
-		FileName = path, SavePlayers = true, IsolatePlayers = false,
-		MaxSize = 1024 * 1024 * 1024, MaxThreads = threads, ShowStatus = false,
-		SafeMode = false, IgnoreSpecialProperties = false, IgnoreDefaultProps = false,
-		ScriptMode = "Decompile",
+	local hasVerify = type(isfile) == "function"
+	local hasSize = type(getfilesize) == "function"
+
+	local function fileReady()
+		if not hasVerify then return true end
+		if not isfile(path) then return false end
+		if hasSize then
+			local ok, sz = pcall(getfilesize, path)
+			return ok and type(sz) == "number" and sz > 0
+		end
+		return true
+	end
+
+	local function waitForFile()
+		if not hasVerify then return true end
+		for _ = 1, 15 do
+			if fileReady() then return true end
+			task.wait(0.2)
+		end
+		return fileReady()
+	end
+
+	local function cleanPath()
+		if hasVerify and isfile(path) and type(delfile) == "function" then
+			pcall(delfile, path)
+		end
+	end
+
+	local candidates = {
+		{
+			FileName = path, SavePlayers = true, IsolatePlayers = false,
+			MaxSize = 1024 * 1024 * 1024, MaxThreads = threads, ShowStatus = false,
+			SafeMode = false, IgnoreSpecialProperties = false, IgnoreDefaultProps = false,
+			ScriptMode = "Decompile",
+		},
+		{ FileName = path, SavePlayers = true, MaxSize = 1024 * 1024 * 1024, MaxThreads = threads },
+		path,
 	}
-	if pcall(saver, full) then return true end
-	if pcall(saver, { FileName = path, SavePlayers = true, MaxSize = 1024 * 1024 * 1024, MaxThreads = threads }) then return true end
-	if pcall(saver, path) then return true end
+
+	for _, arg in ipairs(candidates) do
+		cleanPath()
+		local ok = pcall(saver, arg)
+		if ok and waitForFile() then
+			return true
+		end
+		cleanPath()
+	end
 	return false
 end
 
@@ -1418,8 +1543,9 @@ local function exportGame()
 	local hasFiles = writefile and isfile and readfile
 
 	if hasFiles and trySaveInstance(path) then
+		-- file already exists and is non-empty; wait briefly for size to settle
 		local stable, last, waited = 0, -1, 0
-		while waited < 600 and not closed do
+		while waited < 12 and not closed do
 			task.wait(0.2)
 			waited = waited + 0.2
 			if isfile(path) then
@@ -1715,6 +1841,23 @@ local function dropSummary()
 	return table.concat(parts, ", ")
 end
 
+local function assetsSummary()
+	if (stats.assetsFound or 0) == 0 then return nil end
+	local written = stats.assetsSaved or 0
+	local fetched = stats.assetsFetched or 0
+	local invalid = stats.assetsInvalid or 0
+	local failed = stats.assetsFailed or 0
+	local skipped = stats.assetsSkipped or 0
+	local parts = {}
+	if written > 0 then parts[#parts + 1] = ("%d written"):format(written) end
+	if fetched > written then parts[#parts + 1] = ("%d fetched (not written)"):format(fetched - written) end
+	if invalid > 0 then parts[#parts + 1] = ("%d invalid"):format(invalid) end
+	if failed > 0 then parts[#parts + 1] = ("%d failed"):format(failed) end
+	if skipped > 0 then parts[#parts + 1] = ("%d skipped"):format(skipped) end
+	if #parts == 0 then parts[#parts + 1] = "none saved" end
+	return ("assets %s / %d found"):format(table.concat(parts, ", "), stats.assetsFound)
+end
+
 --==================== ui ====================
 local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(900, 700)
 local winW = math.clamp(vp.X * (isMobile and 0.94 or 0.62), 320, 620)
@@ -1850,7 +1993,7 @@ end
 --==================== ui build ====================
 safeParagraph({
 	Title = "GameGrabber",
-	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script, validates the result, captures every referenced texture/mesh/asset into an assets folder with a manifest, packages the whole thing into a zip, then uploads it to a chain of file hosts with per-host size gates. Client-only services (UserGameSettings, UserInputService, CoreGui, ...) are skipped so Studio opens the dump cleanly. Closing the window wipes every buffer and reference this script holds.",
+	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script, validates the result, captures every referenced texture/mesh/asset into an assets folder with a manifest, packages the whole thing into a zip, then uploads it to a chain of file hosts with per-host size gates. Client-only services (UserGameSettings, UserInputService, CoreGui, ...) are skipped so Studio opens the dump cleanly. Downloaded assets are validated (PNG/JPG/GIF/KTX2/FMD/OggS magic, HTML/JSON error pages rejected) before write. Closing the window wipes every buffer and reference this script holds.",
 })
 
 do
@@ -1934,7 +2077,7 @@ safeToggle({
 
 safeToggle({
 	Title = "Grab textures, meshes, models",
-	Desc = "downloads every rbxassetid referenced by the dump into an assets folder",
+	Desc = "downloads every rbxassetid referenced by the dump into an assets folder; responses are validated before write",
 	Value = true,
 	Callback = function(v) grabAssets = v end,
 })
@@ -2041,9 +2184,8 @@ safeButton({
 			if stats.skippedService > 0 then
 				summary = summary .. (" · skipped %d non-place service(s)"):format(stats.skippedService)
 			end
-			if stats.assetsFound and stats.assetsFound > 0 then
-				summary = summary .. (" · assets %d saved / %d found"):format(stats.assetsSaved or 0, stats.assetsFound)
-			end
+			local aSum = assetsSummary()
+			if aSum then summary = summary .. " · " .. aSum end
 			if data:sub(1, 8) == "<roblox!" then
 				summary = summary .. " · binary"
 			end
@@ -2159,7 +2301,7 @@ safeButton({
 
 safeParagraph({
 	Title = "Notes",
-	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap. Bones whose parent is not a BasePart or Bone are skipped. Client-only services (UserGameSettings, UserInputService, GuiService, VRService, ContextActionService, HapticService, VirtualInputManager, VirtualUser, CoreGui, StudioService, MessageBusService, CaptureService, ...) are skipped so Studio opens the dump cleanly; Services whitelist: Workspace, Lighting, ReplicatedFirst, ReplicatedStorage, StarterGui, StarterPack, StarterPlayer, SoundService, MaterialService, Teams, Chat, TextChatService, Players, ServerStorage, ServerScriptService. Upload chain: gofile.io (10 GB) -> Temp.sh (4 GB) -> Litterbox (1 GB) -> 0x0.st (512 MB) -> Catbox (200 MB) -> TempFile.org (100 MB) -> tmpfiles (100 MB) -> Uguu (128 MB). Hosts smaller than the payload are skipped.",
+	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 2 GB hard cap on XML. 1 GB total assets, 256 MB per asset. Bones whose parent is not a BasePart or Bone are skipped. Client-only services (UserGameSettings, UserInputService, GuiService, VRService, ContextActionService, HapticService, VirtualInputManager, VirtualUser, CoreGui, StudioService, MessageBusService, CaptureService, ...) are skipped so Studio opens the dump cleanly. Downloaded assets are validated against image/mesh/sound magic bytes; HTML/JSON error pages are rejected. Upload chain: gofile.io (10 GB) -> Temp.sh (4 GB) -> Litterbox (1 GB) -> 0x0.st (512 MB) -> Catbox (200 MB) -> TempFile.org (100 MB) -> tmpfiles (100 MB) -> Uguu (128 MB). Hosts smaller than the payload are skipped. Closing the window wipes in-memory state; downloaded files stay on disk.",
 })
 
 pcall(function() Window:SelectTab(1) end)
