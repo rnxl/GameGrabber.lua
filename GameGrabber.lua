@@ -6,22 +6,21 @@
 	execute in-game. mobile + pc.
 
 	This revision:
-	- Adds asset capture. Every rbxassetid referenced by any serialized property
-	  (including Source text, SurfaceAppearance maps, Sky textures, SoundId,
-	  MeshId, TextureID, Image, AnimationId) is collected and fetched from
-	  Roblox asset delivery into a GameGrabber_<place>_<time>/assets folder.
-	  A manifest.json maps id -> kind, file, bytes, and the instances/properties
-	  that referenced it.
-	- Fetch order: v2 assetId metadata -> signed CDN location, then v1 asset
-	  redirect, then v1 default without format headers. Meshes request the fmd
-	  format header first.
-	- getinstances() and CoreGui are added to the root set so the dump covers
-	  the whole client-side instance heap, not only services, nil and modules.
-	- Large pushes are skipped after SOFT_LIMIT or when a large push would cross
-	  MAX_BYTES, so closure tags always fit under the hard cap.
-	- Tag balance is read from in-process counters, not by rescanning the payload.
-	- The CDATA terminator is escaped in watermark text.
-	- dumpRoot pairs open and close tags atomically and uses direct recursion.
+	- Asset packaging: when assets are captured, a zip is built in memory
+	  containing dump.rbxlx + assets/* + manifest.json + index.txt + README.txt
+	  and uploaded as the primary link. If the zip cannot be built or uploaded,
+	  the XML is uploaded instead. Zip writer uses STORED (no compression) with
+	  proper CRC32 and local/central directory records.
+	- Full XML validation: referent format (RBX + digits), duplicate referent
+	  detection, empty class detection, CDATA balance, dangling Ref targets,
+	  control-char check. CDATA and comment blocks are skipped during scans.
+	  Tag balance uses the writer's in-process counters as the authority.
+	- esc() and emitSource() strip invalid XML control characters (0x00-0x08,
+	  0x0B, 0x0C, 0x0E-0x1F) so output is always well-formed XML text.
+	- CRC32 yields every 500k bytes so the game stays responsive during
+	  packaging of large payloads.
+	- Package size cap: if XML + assets exceeds PACKAGE_LIMIT (200 MB) the zip
+	  is skipped and the XML is uploaded on its own.
 ]]
 
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -71,6 +70,7 @@ local forceAnchor = false
 local wantNil = true
 local wantModules = true
 local grabAssets = true
+local packageZip = true
 local lastLink = ""
 local markEnabled = true
 local markText = "github.com/rnxl/GameGrabber.lua"
@@ -83,6 +83,7 @@ local MAX_PROP_BYTES = 8 * 1024 * 1024
 local MAX_ASSET_COUNT = 4000
 local MAX_ASSET_BYTES = 64 * 1024 * 1024
 local MAX_ASSET_TOTAL = 256 * 1024 * 1024
+local PACKAGE_LIMIT = 200 * 1024 * 1024
 
 --==================== pacing ====================
 local INTENSITY = {
@@ -122,8 +123,15 @@ local function recordDrop(t)
 end
 
 --==================== helpers ====================
+local CTRL_PATTERN = "[%z\1-\8\11\12\14-\31]"
+
+local function stripCtl(s)
+	return (s:gsub(CTRL_PATTERN, ""))
+end
+
 local function esc(s)
-	return (tostring(s):gsub("[&<>\"']", { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;", ['"'] = "&quot;", ["'"] = "&apos;" }))
+	s = stripCtl(tostring(s))
+	return (s:gsub("[&<>\"']", { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;", ['"'] = "&quot;", ["'"] = "&apos;" }))
 end
 
 local function human(b)
@@ -189,8 +197,140 @@ local function copy(text)
 	return false
 end
 
+--==================== zip writer (STORED, no compression) ====================
+local zip = {}
+
+do
+	local band = bit32.band
+	local bxor = bit32.bxor
+	local rshift = bit32.rshift
+
+	local crcTable
+	local function initCrc()
+		crcTable = {}
+		for i = 0, 255 do
+			local c = i
+			for _ = 1, 8 do
+				if band(c, 1) == 1 then
+					c = bxor(0xEDB88320, rshift(c, 1))
+				else
+					c = rshift(c, 1)
+				end
+			end
+			crcTable[i] = c
+		end
+	end
+
+	local function crc32(data)
+		if not crcTable then initCrc() end
+		local crc = 0xFFFFFFFF
+		local len = #data
+		local i = 1
+		local sinceYield = 0
+		while i <= len do
+			local endI = math.min(i + 99999, len)
+			for j = i, endI do
+				local b = data:byte(j)
+				crc = bxor(crcTable[band(bxor(crc, b), 0xFF)], rshift(crc, 8))
+			end
+			i = endI + 1
+			sinceYield = sinceYield + (endI - (i - 1) + 99999)
+			if (endI % 500000) < 100000 and sinceYield >= 500000 then
+				task.wait()
+				sinceYield = 0
+				if closed then return 0 end
+			end
+		end
+		return bxor(crc, 0xFFFFFFFF)
+	end
+
+	local function u16(n)
+		return string.char(band(n, 0xFF), band(rshift(n, 8), 0xFF))
+	end
+
+	local function u32(n)
+		return string.char(
+			band(n, 0xFF),
+			band(rshift(n, 8), 0xFF),
+			band(rshift(n, 16), 0xFF),
+			band(rshift(n, 24), 0xFF)
+		)
+	end
+
+	local PK_LOCAL = string.char(80, 75, 3, 4)
+	local PK_CENTRAL = string.char(80, 75, 1, 2)
+	local PK_EOCD = string.char(80, 75, 5, 6)
+
+	function zip.build(entries)
+		local localParts = {}
+		local centralParts = {}
+		local offset = 0
+
+		for _, e in ipairs(entries) do
+			local name = e.name
+			local data = e.data
+			if type(data) ~= "string" then data = tostring(data or "") end
+			local crc = crc32(data)
+			local size = #data
+			local nameLen = #name
+
+			local lh = PK_LOCAL
+				.. u16(20)
+				.. u16(0)
+				.. u16(0)
+				.. u16(0)
+				.. u16(0x5821)
+				.. u32(crc)
+				.. u32(size)
+				.. u32(size)
+				.. u16(nameLen)
+				.. u16(0)
+				.. name
+
+			localParts[#localParts + 1] = lh
+			localParts[#localParts + 1] = data
+
+			local ch = PK_CENTRAL
+				.. u16(20)
+				.. u16(20)
+				.. u16(0)
+				.. u16(0)
+				.. u16(0)
+				.. u16(0x5821)
+				.. u32(crc)
+				.. u32(size)
+				.. u32(size)
+				.. u16(nameLen)
+				.. u16(0)
+				.. u16(0)
+				.. u16(0)
+				.. u16(0)
+				.. u32(0)
+				.. u32(offset)
+				.. name
+
+			centralParts[#centralParts + 1] = ch
+
+			offset = offset + #lh + size
+		end
+
+		local centralSize = 0
+		for _, p in ipairs(centralParts) do centralSize = centralSize + #p end
+
+		local eocd = PK_EOCD
+			.. u16(0)
+			.. u16(0)
+			.. u16(#entries)
+			.. u16(#entries)
+			.. u32(centralSize)
+			.. u32(offset)
+			.. u16(0)
+
+		return table.concat(localParts) .. table.concat(centralParts) .. eocd
+	end
+end
+
 --==================== asset collection ====================
--- Any string property that carries rbxassetid:// or ?id= is an asset reference.
 local function assetIdsIn(s)
 	local ids = {}
 	for id in s:gmatch("rbxassetid://(%d+)") do ids[#ids + 1] = id end
@@ -267,7 +407,6 @@ local function assetFromValue(v, inst, prop)
 	end
 end
 
--- Curated asset-bearing classes, used when GetProperties is unavailable.
 local ASSET_PROPS = {
 	{ class = "MeshPart", props = { "MeshId", "TextureID" } },
 	{ class = "SpecialMesh", props = { "MeshId", "TextureID" } },
@@ -342,7 +481,7 @@ end
 local barSet
 local function progress(f, txt)
 	if closed then return end
-	f = math.clamp(f or 0, 1, 1)
+	f = math.clamp(f or 0, 0, 1)
 	if barSet then pcall(barSet, f, txt) end
 end
 
@@ -418,7 +557,6 @@ local function fetchAssetBytes(id, kind)
 	local h = headers
 	if kind == "mesh" then h = meshHeaders end
 
-	-- v2 metadata -> signed location
 	local code, body = httpGetBinary("https://assetdelivery.roblox.com/v2/assetId/" .. id, h)
 	if code and body then
 		if body:sub(1, 1) ~= "{" then return body, "v2-direct" end
@@ -435,7 +573,6 @@ local function fetchAssetBytes(id, kind)
 		end
 	end
 
-	-- v1 redirect with format headers
 	local code1, body1 = httpGetBinary("https://assetdelivery.roblox.com/v1/asset/?id=" .. id, h)
 	if code1 and body1 then
 		if body1:sub(1, 1) == "{" then
@@ -449,7 +586,6 @@ local function fetchAssetBytes(id, kind)
 		end
 	end
 
-	-- v1 default, no format headers (works for many image and mesh assets)
 	local code3, body3 = httpGetBinary("https://assetdelivery.roblox.com/v1/asset/?id=" .. id, headers)
 	if code3 and body3 then
 		if body3:sub(1, 1) ~= "{" then return body3, "v1-default" end
@@ -532,7 +668,7 @@ local function downloadAssets()
 
 		processed = processed + 1
 		if processed % 2 == 0 or processed == total then
-			progress(0.945 + 0.035 * (processed / math.max(total, 1)),
+			progress(0.945 + 0.030 * (processed / math.max(total, 1)),
 				("assets %d/%d  ·  %s"):format(processed, total, human(totalBytes)))
 		end
 		breathe()
@@ -545,7 +681,8 @@ local function downloadAssets()
 	stats.assetsBytes = totalBytes
 end
 
-local function buildManifest()
+--==================== manifest ====================
+local function buildManifestTable()
 	local list = {}
 	for _, id in ipairs(assetOrder) do
 		local a = assetMap[id]
@@ -576,15 +713,14 @@ local function buildManifest()
 	}
 end
 
-local function writeManifest()
-	if type(writefile) ~= "function" or not HttpService or not HttpService.JSONEncode then return nil, nil end
-	local ok, json = pcall(function() return HttpService:JSONEncode(buildManifest()) end)
-	if not ok or type(json) ~= "string" then return nil, nil end
-	local dir = assetsFolder()
-	ensureFolder(dir)
-	local path = dir .. "/manifest.json"
-	pcall(writefile, path, json)
+local function buildManifestJson()
+	if not HttpService or not HttpService.JSONEncode then return nil end
+	local ok, json = pcall(function() return HttpService:JSONEncode(buildManifestTable()) end)
+	if ok and type(json) == "string" then return json end
+	return nil
+end
 
+local function buildIndexText()
 	local lines = { "id\tkind\tstatus\tbytes\tfile" }
 	for _, id in ipairs(assetOrder) do
 		local a = assetMap[id]
@@ -594,14 +730,20 @@ local function writeManifest()
 			)
 		end
 	end
-	pcall(writefile, dir .. "/index.txt", table.concat(lines, "\n"))
+	return table.concat(lines, "\n")
+end
 
-	local readme = table.concat({
+local function buildReadmeText()
+	return table.concat({
 		"GameGrabber asset dump",
 		("place %d (%s)"):format(game.PlaceId, tostring(game.Name)),
 		"",
-		"The .rbxlx keeps original rbxassetid references.",
-		"Files in assets/ are raw bytes fetched from Roblox asset delivery.",
+		"Package contents:",
+		"  dump.rbxlx      - the serialized place, original rbxassetid references kept",
+		"  manifest.json   - id -> kind, status, bytes, file, source instances, error",
+		"  index.txt       - one line per asset",
+		"  assets/         - raw bytes fetched from Roblox asset delivery",
+		"",
 		"Re-upload a file to Roblox for a new id, or load it in an executor",
 		"with getcustomasset(path) and swap the Content property.",
 		"",
@@ -611,9 +753,63 @@ local function writeManifest()
 		"",
 		"manifest.json fields: id, kind, status, bytes, file, url, error, sources[].",
 	}, "\n")
-	pcall(writefile, dir .. "/README.txt", readme)
+end
 
-	return path, json
+local function writeManifestFiles()
+	if type(writefile) ~= "function" then return nil end
+	local dir = assetsFolder()
+	ensureFolder(dir)
+	local json = buildManifestJson()
+	if json then pcall(writefile, dir .. "/manifest.json", json) end
+	pcall(writefile, dir .. "/index.txt", buildIndexText())
+	pcall(writefile, dir .. "/README.txt", buildReadmeText())
+	return json
+end
+
+--==================== packaging ====================
+local function buildPackageZip(xmlData, manifestJson)
+	local entries = {}
+	local totalSize = 0
+
+	entries[#entries + 1] = { name = "dump.rbxlx", data = xmlData }
+	totalSize = totalSize + #xmlData
+
+	if manifestJson then
+		entries[#entries + 1] = { name = "manifest.json", data = manifestJson }
+		totalSize = totalSize + #manifestJson
+	end
+
+	local indexTxt = buildIndexText()
+	entries[#entries + 1] = { name = "index.txt", data = indexTxt }
+	totalSize = totalSize + #indexTxt
+
+	local readmeTxt = buildReadmeText()
+	entries[#entries + 1] = { name = "README.txt", data = readmeTxt }
+	totalSize = totalSize + #readmeTxt
+
+	if type(readfile) == "function" then
+		local dir = assetsFolder()
+		for _, id in ipairs(assetOrder) do
+			local a = assetMap[id]
+			if a and a.status == "ok" and a.file and a.file ~= "" then
+				local ok, fileData = pcall(readfile, dir .. "/" .. a.file)
+				if ok and type(fileData) == "string" and #fileData > 0 then
+					entries[#entries + 1] = { name = a.file, data = fileData }
+					totalSize = totalSize + #fileData
+				end
+			end
+		end
+	end
+
+	if totalSize > PACKAGE_LIMIT then
+		return nil, "package too large: " .. human(totalSize)
+	end
+
+	local ok, zipData = pcall(zip.build, entries)
+	if not ok or type(zipData) ~= "string" or #zipData == 0 then
+		return nil, "zip build failed: " .. tostring(zipData)
+	end
+	return zipData
 end
 
 --==================== referent pre-pass ====================
@@ -677,6 +873,7 @@ local function tag(out, kind, prop, body)
 end
 
 local function emitSource(out, v)
+	v = stripCtl(tostring(v))
 	if #v > MAX_PROP_BYTES then
 		v = v:sub(1, MAX_PROP_BYTES) .. "\n-- [GameGrabber] source exceeded property budget, truncated\n"
 		stats.truncated = true
@@ -688,7 +885,6 @@ end
 local function emitProp(out, inst, prop, v)
 	local t = typeof(v)
 
-	-- asset capture: any string/content property that references an asset id
 	if t == "string" or t == "ProtectedString" or t == "Content" then
 		local s = tostring(v)
 		if s:find("rbxassetid://", 1, true) or s:find("id=", 1, true) then
@@ -700,7 +896,7 @@ local function emitProp(out, inst, prop, v)
 		if prop == "Source" then
 			emitSource(out, tostring(v))
 		else
-			local s = tostring(v)
+			local s = stripCtl(tostring(v))
 			if #s > MAX_PROP_BYTES then
 				s = s:sub(1, MAX_PROP_BYTES)
 				stats.truncated = true
@@ -859,7 +1055,6 @@ local function dumpRoot(inst, depth)
 	pushHard("</Properties>")
 	stats.closeProp = stats.closeProp + 1
 
-	-- fallback asset scan when GetProperties was unavailable for this class
 	if propCache[inst.ClassName] == false then
 		pcall(scanInstanceAssets, inst)
 	end
@@ -906,7 +1101,6 @@ local function collectRoots()
 		if ok and svc then add(svc) end
 	end
 
-	-- full client instance heap, when the executor exposes it
 	if getinstances then
 		local ok, list = pcall(getinstances)
 		if ok and type(list) == "table" then
@@ -969,7 +1163,82 @@ local function buildXML()
 	return xml
 end
 
---==================== validation ====================
+--==================== full validation ====================
+local function scanXML(xml)
+	local seen = {}
+	local dupes = 0
+	local badRef = 0
+	local emptyClass = 0
+	local refTargets = {}
+	local pos = 1
+	local len = #xml
+	local lastYield = os.clock()
+
+	while pos <= len do
+		local s = xml:find("<", pos, true)
+		if not s then break end
+
+		if xml:sub(s, s + 8) == "<![CDATA[" then
+			local ce = xml:find("]]>", s + 9, true)
+			if not ce then break end
+			pos = ce + 3
+		elseif xml:sub(s, s + 3) == "<!--" then
+			local ce = xml:find("-->", s + 4, true)
+			if not ce then break end
+			pos = ce + 3
+		else
+			local e = xml:find(">", s, true)
+			if not e then break end
+
+			if xml:sub(s, s + 1) == "</" then
+				pos = e + 1
+			elseif xml:sub(s, s + 5) == "<Item " then
+				local tag = xml:sub(s, e)
+				local cls = tag:match('class="([^"]*)"')
+				local ref = tag:match('referent="([^"]*)"')
+				if cls == "" then emptyClass = emptyClass + 1 end
+				if ref then
+					if not ref:match("^RBX%d+$") then badRef = badRef + 1 end
+					if seen[ref] then dupes = dupes + 1 else seen[ref] = true end
+				end
+				pos = e + 1
+			elseif xml:sub(s, s + 4) == "<Ref " then
+				local close = xml:find("</Ref>", e, true)
+				if close then
+					local target = xml:sub(e + 1, close - 1)
+					if target ~= "" then
+						refTargets[target] = (refTargets[target] or 0) + 1
+					end
+					pos = close + 6
+				else
+					pos = e + 1
+				end
+			else
+				pos = e + 1
+			end
+		end
+
+		if os.clock() - lastYield > 0.25 then
+			task.wait()
+			lastYield = os.clock()
+			if closed then break end
+		end
+	end
+
+	local dangling = 0
+	for target in pairs(refTargets) do
+		if not seen[target] then dangling = dangling + 1 end
+	end
+
+	return {
+		seen = seen,
+		dupes = dupes,
+		badRef = badRef,
+		emptyClass = emptyClass,
+		dangling = dangling,
+	}
+end
+
 local function validateXML(xml)
 	local errs, notes = {}, {}
 	local len = #xml
@@ -1001,70 +1270,20 @@ local function validateXML(xml)
 		errs[#errs + 1] = ("%d item(s) without properties"):format(stats.openItem - stats.openProp)
 	end
 
-	local seen, dupes, emptyClass = {}, 0, 0
-	local pos = 1
-	local lastYieldV = os.clock()
-	while pos <= len do
-		local s = xml:find("<", pos, true)
-		if not s then break end
-		if xml:sub(s, s + 8) == "<![CDATA[" then
-			local ce = xml:find("]]>", s + 9, true)
-			if not ce then break end
-			pos = ce + 3
-		elseif xml:sub(s, s + 3) == "<!--" then
-			local ce = xml:find("-->", s + 4, true)
-			if not ce then break end
-			pos = ce + 3
-		elseif xml:sub(s, s + 5) == "<Item " then
-			local e = xml:find(">", s, true)
-			if not e then break end
-			local chunk = xml:sub(s, e)
-			local cls = chunk:match('class="([^"]*)"')
-			local ref = chunk:match('referent="([^"]*)"')
-			if cls == "" then emptyClass = emptyClass + 1 end
-			if ref then
-				if seen[ref] then dupes = dupes + 1 else seen[ref] = true end
-			end
-			pos = e + 1
-		else
-			pos = s + 1
-		end
-		if os.clock() - lastYieldV > 0.25 then
-			task.wait()
-			lastYieldV = os.clock()
-			if closed then return {}, notes end
-		end
+	local _, ctrlCount = xml:gsub(CTRL_PATTERN, "")
+	if ctrlCount > 0 then
+		notes[#notes + 1] = ("%d control char(s) in output"):format(ctrlCount)
 	end
 
-	local dangling = 0
-	pos = 1
-	while pos <= len do
-		local s = xml:find("<", pos, true)
-		if not s then break end
-		if xml:sub(s, s + 8) == "<![CDATA[" then
-			local ce = xml:find("]]>", s + 9, true)
-			if not ce then break end
-			pos = ce + 3
-		elseif xml:sub(s, s + 3) == "<!--" then
-			local ce = xml:find("-->", s + 4, true)
-			if not ce then break end
-			pos = ce + 3
-		elseif xml:sub(s, s + 4) == "<Ref " then
-			local e = xml:find(">", s, true)
-			if not e then break end
-			local close = xml:find("</Ref>", e, true)
-			if not close then break end
-			local target = xml:sub(e + 1, close - 1)
-			if target ~= "" and not seen[target] then dangling = dangling + 1 end
-			pos = close + 6
-		else
-			pos = s + 1
-		end
-		if os.clock() - lastYieldV > 0.25 then
-			task.wait()
-			lastYieldV = os.clock()
-			if closed then return {}, notes end
-		end
+	local scan = scanXML(xml)
+	if scan.dupes > 0 then
+		errs[#errs + 1] = ("%d duplicate referent(s)"):format(scan.dupes)
+	end
+	if scan.badRef > 0 then
+		errs[#errs + 1] = ("%d invalid referent(s)"):format(scan.badRef)
+	end
+	if scan.emptyClass > 0 then
+		errs[#errs + 1] = ("%d item(s) with empty class"):format(scan.emptyClass)
 	end
 
 	local cOpen, cClose = 0, 0
@@ -1082,11 +1301,13 @@ local function validateXML(xml)
 		cClose = cClose + 1
 		cp = i + 3
 	end
-	if cOpen ~= cClose then errs[#errs + 1] = ("unbalanced cdata %d/%d"):format(cOpen, cClose) end
+	if cOpen ~= cClose then
+		errs[#errs + 1] = ("unbalanced cdata %d/%d"):format(cOpen, cClose)
+	end
 
-	if dupes > 0 then errs[#errs + 1] = ("%d duplicate referent(s)"):format(dupes) end
-	if emptyClass > 0 then errs[#errs + 1] = ("%d item(s) with empty class"):format(emptyClass) end
-	if dangling > 0 then notes[#notes + 1] = ("%d ref(s) point outside the dump"):format(dangling) end
+	if scan.dangling > 0 then
+		notes[#notes + 1] = ("%d ref(s) point outside the dump"):format(scan.dangling)
+	end
 
 	return errs, notes
 end
@@ -1094,6 +1315,10 @@ end
 --==================== export ====================
 local function dumpName()
 	return ("GameGrabber_%d_%d.rbxlx"):format(game.PlaceId, os.time())
+end
+
+local function zipName()
+	return ("GameGrabber_%d_%d.zip"):format(game.PlaceId, os.time())
 end
 
 local function trySaveInstance(path)
@@ -1322,7 +1547,7 @@ local function upload(data, givenName)
 	local errors = {}
 	for _, svc in ipairs(UPLOAD_CHAIN) do
 		if closed then return nil, "closed" end
-		progress(0.97, ("uploading %s -> %s..."):format(human(#data), svc.name))
+		progress(0.96, ("uploading %s -> %s..."):format(human(#data), svc.name))
 		local ok, url, err = pcall(svc.fn, data, fileName)
 		if closed then return nil, "closed" end
 		if ok and url and url:find("^https?://") then
@@ -1481,7 +1706,7 @@ end
 --==================== ui build ====================
 safeParagraph({
 	Title = "GameGrabber",
-	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script with a header, validates the result, captures every referenced texture/mesh/asset into an assets folder with a manifest, then tries a chain of file hosts until one returns a link. getinstances, nil instances and loaded modules are all included. Closing the window wipes every buffer and reference this script holds.",
+	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script, validates the result, captures every referenced texture/mesh/asset into an assets folder with a manifest, packages the whole thing into a zip, then uploads it to a chain of file hosts. Full XML validation runs before upload; control characters are stripped so output is always well-formed XML. Closing the window wipes every buffer and reference this script holds.",
 })
 
 do
@@ -1571,6 +1796,13 @@ safeToggle({
 })
 
 safeToggle({
+	Title = "Package as zip",
+	Desc = "bundles dump + assets + manifest into a single zip for upload",
+	Value = true,
+	Callback = function(v) packageZip = v end,
+})
+
+safeToggle({
 	Title = "Anchor all parts",
 	Desc = "stops the map collapsing when you open it",
 	Value = false,
@@ -1629,13 +1861,30 @@ safeButton({
 			task.wait()
 			if closed then busy = false return end
 
-			local manifestPath, manifestJson = nil, nil
+			local manifestJson = nil
+			local zipData = nil
+			local zipErr = nil
+
 			if grabAssets then
 				progress(0.945, ("assets  ·  %d found"):format(#assetOrder))
 				task.wait()
 				downloadAssets()
 				if closed then busy = false return end
-				manifestPath, manifestJson = writeManifest()
+				manifestJson = writeManifestFiles()
+				if closed then busy = false return end
+
+				if packageZip and stats.assetsSaved and stats.assetsSaved > 0 then
+					progress(0.975, "packaging zip...")
+					task.wait()
+					local okz, zdata, zerr = pcall(buildPackageZip, data, manifestJson)
+					if okz and zdata then
+						zipData = zdata
+					else
+						zipErr = tostring(zerr or zdata or "zip build failed")
+						print("[GameGrabber] zip skipped: " .. zipErr)
+					end
+					if closed then busy = false return end
+				end
 			end
 
 			local summary = ("kept %s · stamped %d · %s%s"):format(
@@ -1659,9 +1908,7 @@ safeButton({
 				busy = false
 				progress(1, ("saved %s"):format(human(#data)))
 				if saved then
-					local extra = ""
-					if manifestPath then extra = (" · assets -> %s"):format(assetsFolder() or "") end
-					if setReport then setReport(summary .. (" · saved -> %s"):format(name) .. extra) end
+					if setReport then setReport(summary .. (" · saved -> %s"):format(name)) end
 					notify("Saved", ("%s via %s · %d stamped -> %s"):format(human(#data), method, stamped, name), "green")
 				else
 					if setReport then setReport(summary .. " · save failed: no writefile") end
@@ -1670,7 +1917,23 @@ safeButton({
 				return
 			end
 
-			local url, hostOrErr = upload(data)
+			local url, hostOrErr = nil, nil
+			local uploadedAs = ""
+
+			if zipData then
+				progress(0.985, ("uploading zip %s..."):format(human(#zipData)))
+				url, hostOrErr = upload(zipData, zipName())
+				uploadedAs = "zip"
+				if not url and not closed then
+					print("[GameGrabber] zip upload failed, falling back to xml")
+					url, hostOrErr = upload(data, dumpName())
+					uploadedAs = "xml"
+				end
+			else
+				url, hostOrErr = upload(data, dumpName())
+				uploadedAs = "xml"
+			end
+
 			busy = false
 			if closed then return end
 			if not url then
@@ -1680,20 +1943,20 @@ safeButton({
 				return
 			end
 			lastLink = url
-
-			local manLink = ""
-			if manifestJson and #manifestJson > 0 then
-				local mu = upload(manifestJson, ("GameGrabber_manifest_%d_%d.json"):format(game.PlaceId, os.time()))
-				if mu then manLink = mu end
-			end
-
 			progress(1, "done")
 			if setLink then setLink(url) end
-			local finalLine = summary .. (" · uploaded via %s"):format(tostring(hostOrErr))
-			if manLink ~= "" then finalLine = finalLine .. (" · manifest %s"):format(manLink) end
+			local finalLine = summary
+			if uploadedAs == "zip" then
+				finalLine = finalLine .. (" · zip %s · uploaded via %s"):format(human(#zipData), tostring(hostOrErr))
+			else
+				if zipErr then
+					finalLine = finalLine .. (" · zip skipped: %s"):format(zipErr)
+				end
+				finalLine = finalLine .. (" · uploaded via %s"):format(tostring(hostOrErr))
+			end
 			if setReport then setReport(finalLine) end
 			local copied = copy(url)
-			notify("Done", (copied and "link copied · " or "link ready · ") .. stamped .. " stamped · " .. tostring(hostOrErr) .. " · " .. url, "green")
+			notify("Done", (copied and "link copied · " or "link ready · ") .. stamped .. " stamped · " .. uploadedAs .. " · " .. tostring(hostOrErr) .. " · " .. url, "green")
 		end)
 	end,
 })
@@ -1748,7 +2011,7 @@ safeButton({
 
 safeParagraph({
 	Title = "Notes",
-	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap. Bones whose parent is not a BasePart or Bone are skipped. Assets: every rbxassetid referenced by the dump is fetched into GameGrabber_<place>_<time>/assets with manifest.json; meshes request fmd format first. Upload chain: TempFile.org -> 0x0.st -> Temp.sh -> Litterbox -> tmpfiles -> Uguu. Closing the window wipes in-memory state; downloaded files stay on disk.",
+	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap. Bones whose parent is not a BasePart or Bone are skipped. Full validation checks referent format, duplicate referents, empty class, CDATA balance, dangling Refs, control characters; output is well-formed XML. Zip packaging bundles dump.rbxlx + assets/ + manifest.json + index.txt + README.txt; if zip is too big (>200 MB) or fails to upload, XML is uploaded alone. Upload chain: TempFile.org -> 0x0.st -> Temp.sh -> Litterbox -> tmpfiles -> Uguu. Closing the window wipes in-memory state; downloaded files stay on disk.",
 })
 
 pcall(function() Window:SelectTab(1) end)
