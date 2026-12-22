@@ -12,7 +12,20 @@ local UIS = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 local isMobile = UIS.TouchEnabled and not UIS.KeyboardEnabled
 
-local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+local WINDUI_URL = "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"
+local UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+local function fetchLib()
+	local bust = WINDUI_URL .. "?t=" .. tostring(os.time()) .. tostring(math.random(1000, 9999))
+	local req = rawget(_G, "request") or (syn and syn.request) or (http and http.request)
+	if req then
+		local ok, res = pcall(req, { Url = bust, Method = "GET", Headers = { ["User-Agent"] = UA } })
+		if ok and type(res) == "table" and res.Body and #res.Body > 1000 then return res.Body end
+	end
+	return game:HttpGet(bust)
+end
+
+local WindUI = loadstring(fetchLib())()
 
 --==================== state ====================
 local busy = false
@@ -21,10 +34,24 @@ local exportOnly = false
 local forceAnchor = false
 local wantNil = true
 local wantModules = true
-local MAX_BYTES = 400 * 1024 * 1024
 local lastLink = ""
 local markEnabled = true
 local markText = "github.com/rnxl/GameGrabber.lua"
+
+local MAX_BYTES = 400 * 1024 * 1024
+local TAIL_RESERVE = 2 * 1024 * 1024
+local SOFT_LIMIT = MAX_BYTES - TAIL_RESERVE
+local MAX_PROP_BYTES = 8 * 1024 * 1024
+
+local stats
+local function resetStats()
+	stats = { dropped = {}, failedRead = 0, refMiss = 0, truncated = false, emitted = 0 }
+end
+resetStats()
+
+local function recordDrop(t)
+	stats.dropped[t] = (stats.dropped[t] or 0) + 1
+end
 
 --==================== helpers ====================
 local function esc(s)
@@ -35,6 +62,13 @@ local function human(b)
 	if b < 1024 then return b .. " B" end
 	if b < 1048576 then return ("%.1f KB"):format(b / 1024) end
 	return ("%.2f MB"):format(b / 1048576)
+end
+
+local function finite(n)
+	if n ~= n then return 0 end
+	if n == math.huge then return 1e12 end
+	if n == -math.huge then return -1e12 end
+	return n
 end
 
 local function notify(t, c, color)
@@ -89,27 +123,30 @@ local function progress(f, txt)
 	if barSet then pcall(barSet, f, txt) end
 end
 
---==================== serializer ====================
-local SKIP_PROPS = {
-	Parent = true, ClassName = true, Name = true, RobloxLocked = true, Tags = true,
-	Font = true, FontFace = true, PhysicalProperties = true, AttributesSerialize = true,
-	SecurityCapabilities = true, Capabilities = true, Sandboxed = true,
-}
+--==================== buffer ====================
+local refMap, emitted, buffer, bytes, refId = {}, {}, {}, 0, 0
 
-local INT_PROPS = {
-	ZIndex = true, LayoutOrder = true, BorderSizePixel = true, TextSize = true,
-	MaxVisibleGraphemes = true, Rotation = true, SliceScale = true,
-}
-
-local refMap, buffer, bytes, refId = {}, {}, 0, 0
-
+-- content push: refuses once the soft budget is spent
 local function push(s)
+	if stats.truncated or bytes >= SOFT_LIMIT then
+		stats.truncated = true
+		return false
+	end
+	buffer[#buffer + 1] = s
+	bytes = bytes + #s
+	return true
+end
+
+-- structural push: always lands, covered by the tail reserve
+local function pushHard(s)
 	buffer[#buffer + 1] = s
 	bytes = bytes + #s
 end
 
+--==================== refs ====================
+-- assign once, never overwrite
 local function assignRefs(inst, depth)
-	if depth > 32 then return end
+	if refMap[inst] or depth > 32 then return end
 	refId = refId + 1
 	refMap[inst] = "RBX" .. refId
 	local ok, kids = pcall(function() return inst:GetChildren() end)
@@ -118,67 +155,116 @@ local function assignRefs(inst, depth)
 	end
 end
 
+--==================== serializer ====================
+local SKIP_PROPS = {
+	Parent = true, ClassName = true, Name = true, RobloxLocked = true, Tags = true,
+	FontFace = true, AttributesSerialize = true, SecurityCapabilities = true,
+	Capabilities = true, Sandboxed = true,
+}
+
+local INT_PROPS = {
+	ZIndex = true, LayoutOrder = true, BorderSizePixel = true, TextSize = true,
+	MaxVisibleGraphemes = true, Rotation = true, SliceScale = true,
+}
+
+local function tag(out, kind, prop, body)
+	out[#out + 1] = "<" .. kind .. ' name="' .. prop .. '">' .. body .. "</" .. kind .. ">"
+end
+
+local function emitSource(out, v)
+	if #v > MAX_PROP_BYTES then
+		v = v:sub(1, MAX_PROP_BYTES) .. "\n-- [GameGrabber] source exceeded property budget, truncated\n"
+		stats.truncated = true
+	end
+	v = v:gsub("]]>", "]]]]><![CDATA[>")
+	tag(out, "ProtectedString", "Source", "<![CDATA[" .. v .. "]]>")
+end
+
 local function emitProp(out, inst, prop, v)
 	local t = typeof(v)
-	local function tag(kind, body)
-		out[#out + 1] = "<" .. kind .. ' name="' .. prop .. '">' .. body .. "</" .. kind .. ">"
-	end
-	if t == "string" then
+
+	if t == "string" or t == "ProtectedString" then
 		if prop == "Source" then
-			tag("ProtectedString", "<![CDATA[" .. v:gsub("]]>", "]]]]><![CDATA[>") .. "]]>")
+			emitSource(out, tostring(v))
 		else
-			tag("string", esc(v))
+			local s = tostring(v)
+			if #s > MAX_PROP_BYTES then
+				s = s:sub(1, MAX_PROP_BYTES)
+				stats.truncated = true
+			end
+			tag(out, "string", prop, esc(s))
 		end
 	elseif t == "boolean" then
-		tag("bool", tostring(v))
+		tag(out, "bool", prop, tostring(v))
 	elseif t == "number" then
-		if INT_PROPS[prop] then tag("int", tostring(math.floor(v))) else tag("float", string.format("%.6f", v)) end
+		if INT_PROPS[prop] then
+			tag(out, "int", prop, tostring(math.floor(finite(v))))
+		else
+			tag(out, "float", prop, string.format("%.6f", finite(v)))
+		end
 	elseif t == "EnumItem" then
-		tag("token", tostring(v.Value))
+		tag(out, "token", prop, tostring(v.Value))
 	elseif t == "Vector3" then
-		tag("Vector3", "<X>" .. v.X .. "</X><Y>" .. v.Y .. "</Y><Z>" .. v.Z .. "</Z>")
+		tag(out, "Vector3", prop, "<X>" .. finite(v.X) .. "</X><Y>" .. finite(v.Y) .. "</Y><Z>" .. finite(v.Z) .. "</Z>")
 	elseif t == "Vector2" then
-		tag("Vector2", "<X>" .. v.X .. "</X><Y>" .. v.Y .. "</Y>")
+		tag(out, "Vector2", prop, "<X>" .. finite(v.X) .. "</X><Y>" .. finite(v.Y) .. "</Y>")
 	elseif t == "CFrame" then
 		local c = { v:GetComponents() }
 		local keys = { "X", "Y", "Z", "R00", "R01", "R02", "R10", "R11", "R12", "R20", "R21", "R22" }
 		local b = {}
-		for i = 1, 12 do b[#b + 1] = "<" .. keys[i] .. ">" .. c[i] .. "</" .. keys[i] .. ">" end
-		tag("CoordinateFrame", table.concat(b))
+		for i = 1, 12 do b[#b + 1] = "<" .. keys[i] .. ">" .. finite(c[i]) .. "</" .. keys[i] .. ">" end
+		tag(out, "CoordinateFrame", prop, table.concat(b))
 	elseif t == "Color3" then
 		if prop == "Color" then
-			tag("Color3", "<R>" .. math.floor(v.R * 255) .. "</R><G>" .. math.floor(v.G * 255) .. "</G><B>" .. math.floor(v.B * 255) .. "</B>")
+			tag(out, "Color3", prop, "<R>" .. math.floor(finite(v.R) * 255) .. "</R><G>" .. math.floor(finite(v.G) * 255) .. "</G><B>" .. math.floor(finite(v.B) * 255) .. "</B>")
 		else
-			tag("Color3", "<R>" .. v.R .. "</R><G>" .. v.G .. "</G><B>" .. v.B .. "</B>")
+			tag(out, "Color3", prop, "<R>" .. finite(v.R) .. "</R><G>" .. finite(v.G) .. "</G><B>" .. finite(v.B) .. "</B>")
 		end
 	elseif t == "BrickColor" then
-		tag("int", tostring(v.Number))
+		tag(out, "int", prop, tostring(v.Number))
 	elseif t == "UDim" then
-		tag("UDim", "<S>" .. v.Scale .. "</S><O>" .. v.Offset .. "</O>")
+		tag(out, "UDim", prop, "<S>" .. finite(v.Scale) .. "</S><O>" .. math.floor(finite(v.Offset)) .. "</O>")
 	elseif t == "UDim2" then
-		tag("UDim2", "<XS>" .. v.X.Scale .. "</XS><XO>" .. v.X.Offset .. "</XO><YS>" .. v.Y.Scale .. "</YS><YO>" .. v.Y.Offset .. "</YO>")
+		tag(out, "UDim2", prop, "<XS>" .. finite(v.X.Scale) .. "</XS><XO>" .. math.floor(finite(v.X.Offset)) .. "</XO><YS>" .. finite(v.Y.Scale) .. "</YS><YO>" .. math.floor(finite(v.Y.Offset)) .. "</YO>")
 	elseif t == "Rect" then
-		tag("Rect", "<min><X>" .. v.Min.X .. "</X><Y>" .. v.Min.Y .. "</Y></min><max><X>" .. v.Max.X .. "</X><Y>" .. v.Max.Y .. "</Y></max>")
+		tag(out, "Rect", prop, "<min><X>" .. finite(v.Min.X) .. "</X><Y>" .. finite(v.Min.Y) .. "</Y></min><max><X>" .. finite(v.Max.X) .. "</X><Y>" .. finite(v.Max.Y) .. "</Y></max>")
 	elseif t == "NumberRange" then
-		tag("NumberRange", "<min>" .. v.Min .. "</min><max>" .. v.Max .. "</max>")
+		tag(out, "NumberRange", prop, "<min>" .. finite(v.Min) .. "</min><max>" .. finite(v.Max) .. "</max>")
 	elseif t == "NumberSequence" then
 		local b = {}
 		for _, kp in ipairs(v.Keypoints) do
-			b[#b + 1] = "<Keypoint><time>" .. kp.Time .. "</time><value>" .. kp.Value .. "</value><envelope>" .. kp.Envelope .. "</envelope></Keypoint>"
+			b[#b + 1] = "<Keypoint><time>" .. finite(kp.Time) .. "</time><value>" .. finite(kp.Value) .. "</value><envelope>" .. finite(kp.Envelope) .. "</envelope></Keypoint>"
 		end
-		tag("NumberSequence", "<keypoints>" .. table.concat(b) .. "</keypoints>")
+		tag(out, "NumberSequence", prop, "<keypoints>" .. table.concat(b) .. "</keypoints>")
 	elseif t == "ColorSequence" then
 		local b = {}
 		for _, kp in ipairs(v.Keypoints) do
-			b[#b + 1] = "<Keypoint><time>" .. kp.Time .. "</time><color><R>" .. kp.Value.R .. "</R><G>" .. kp.Value.G .. "</G><B>" .. kp.Value.B .. "</B></color><envelope>" .. kp.Envelope .. "</envelope></Keypoint>"
+			b[#b + 1] = "<Keypoint><time>" .. finite(kp.Time) .. "</time><color><R>" .. finite(kp.Value.R) .. "</R><G>" .. finite(kp.Value.G) .. "</G><B>" .. finite(kp.Value.B) .. "</B></color><envelope>" .. finite(kp.Envelope) .. "</envelope></Keypoint>"
 		end
-		tag("ColorSequence", "<keypoints>" .. table.concat(b) .. "</keypoints>")
+		tag(out, "ColorSequence", prop, "<keypoints>" .. table.concat(b) .. "</keypoints>")
+	elseif t == "PhysicalProperties" then
+		tag(out, "PhysicalProperties", prop, table.concat({
+			"<Density>" .. finite(v.Density) .. "</Density>",
+			"<Friction>" .. finite(v.Friction) .. "</Friction>",
+			"<Elasticity>" .. finite(v.Elasticity) .. "</Elasticity>",
+			"<FrictionWeight>" .. finite(v.FrictionWeight) .. "</FrictionWeight>",
+			"<ElasticityWeight>" .. finite(v.ElasticityWeight) .. "</ElasticityWeight>",
+		}))
+	elseif t == "Font" then
+		local fam = tostring(v.Family or "")
+		tag(out, "Font", prop, table.concat({
+			"<Family><url>" .. esc(fam) .. "</url></Family>",
+			"<Weight>" .. tostring(v.Weight and v.Weight.Value or 400) .. "</Weight>",
+			"<Style>" .. tostring(v.Style and v.Style.Value or 0) .. "</Style>",
+		}))
 	elseif t == "Content" then
 		local s = tostring(v)
-		if s ~= "" then tag("Content", "<url>" .. esc(s) .. "</url>") end
+		if s ~= "" then tag(out, "Content", prop, "<url>" .. esc(s) .. "</url>") end
 	elseif t == "Instance" then
 		local r = refMap[v]
-		if r then tag("Ref", r) end
+		if r then tag(out, "Ref", prop, r) else stats.refMiss = stats.refMiss + 1 end
+	else
+		recordDrop(t)
 	end
 end
 
@@ -199,11 +285,16 @@ local function serializeProps(inst, out)
 	local ok, names = pcall(function() return inst:GetProperties() end)
 	if ok and type(names) == "table" then
 		for _, prop in ipairs(names) do
-			if not SKIP_PROPS[prop] and bytes < MAX_BYTES then
+			if stats.truncated then break end
+			if not SKIP_PROPS[prop] then
 				local okv, v = pcall(function() return inst[prop] end)
-				if okv and v ~= nil then
-					if forceAnchor and prop == "Anchored" then v = true end
-					pcall(emitProp, out, inst, prop, v)
+				if okv then
+					if v ~= nil then
+						if forceAnchor and prop == "Anchored" then v = true end
+						pcall(emitProp, out, inst, prop, v)
+					end
+				else
+					stats.failedRead = stats.failedRead + 1
 				end
 			end
 		end
@@ -223,350 +314,122 @@ local function serializeProps(inst, out)
 end
 
 local function dumpRoot(inst, depth)
-	if bytes > MAX_BYTES or depth > 32 then return end
-	local ref = refMap[inst] or ("RBX" .. tostring(#refMap))
-	push('<Item class="' .. esc(inst.ClassName) .. '" referent="' .. ref .. '">')
-	push("<Properties>")
+	if stats.truncated or depth > 32 then return end
+	local ref = refMap[inst]
+	if not ref then
+		refId = refId + 1
+		ref = "RBX" .. refId
+		refMap[inst] = ref
+	end
+	emitted[inst] = true
+	stats.emitted = stats.emitted + 1
+
+	pushHard('<Item class="' .. esc(inst.ClassName) .. '" referent="' .. ref .. '">')
+	pushHard("<Properties>")
 	local out = { '<string name="Name">' .. esc(inst.Name) .. "</string>" }
 	pcall(serializeProps, inst, out)
-	push(table.concat(out))
-	push("</Properties>")
+	pushHard(table.concat(out))
+	pushHard("</Properties>")
+
 	local ok, kids = pcall(function() return inst:GetChildren() end)
 	if ok and kids then
 		for _, k in ipairs(kids) do
-			if bytes > MAX_BYTES then break end
-			pcall(dumpRoot, k, depth + 1)
+			if stats.truncated then break end
+			if not emitted[k] then pcall(dumpRoot, k, depth + 1) end
 		end
 	end
-	push("</Item>")
+	pushHard("</Item>")
 end
 
+--==================== root collection ====================
 local SERVICES = {
 	"Workspace", "Lighting", "ReplicatedFirst", "ReplicatedStorage", "StarterGui",
 	"StarterPack", "StarterPlayer", "SoundService", "MaterialService", "Teams",
 	"Chat", "TextChatService", "Players",
 }
 
-local function buildXML()
-	refMap, buffer, bytes, refId = {}, {}, 0, 0
+local function collectRoots()
+	local roots, rootSet = {}, {}
 
-	local roots = {}
+	local function add(inst)
+		if not inst or rootSet[inst] then return end
+		for other in pairs(rootSet) do
+			if inst:IsDescendantOf(other) then return end
+		end
+		rootSet[inst] = true
+		roots[#roots + 1] = inst
+	end
+
 	for _, name in ipairs(SERVICES) do
 		local ok, svc = pcall(game.GetService, game, name)
-		if ok and svc then roots[#roots + 1] = svc end
+		if ok and svc then add(svc) end
 	end
+
 	if wantNil and getnilinstances then
-		local ok, nilInsts = pcall(getnilinstances)
-		if ok and type(nilInsts) == "table" then
-			for _, i in ipairs(nilInsts) do
-				if i ~= game then roots[#roots + 1] = i end
+		local ok, list = pcall(getnilinstances)
+		if ok and type(list) == "table" then
+			for _, inst in ipairs(list) do
+				if inst ~= game and inst.Parent == nil then add(inst) end
 			end
 		end
 	end
+
 	if wantModules and getloadedmodules then
-		local ok, mods = pcall(getloadedmodules)
-		if ok and type(mods) == "table" then
-			for _, m in ipairs(mods) do roots[#roots + 1] = m end
+		local ok, list = pcall(getloadedmodules)
+		if ok and type(list) == "table" then
+			for _, inst in ipairs(list) do
+				if inst.Parent == nil then add(inst) end
+			end
 		end
 	end
 
+	return roots
+end
+
+local function buildXML()
+	refMap, emitted, buffer, bytes, refId = {}, {}, {}, 0, 0
+	resetStats()
+
+	local roots = collectRoots()
 	for _, r in ipairs(roots) do pcall(assignRefs, r, 0) end
 
-	push('<?xml version="1.0" encoding="utf-8"?>')
-	push('<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">')
-	push("<External>null</External><External>nil</External>")
+	pushHard('<?xml version="1.0" encoding="utf-8"?>')
+	pushHard('<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">')
+	pushHard("<External>null</External><External>nil</External>")
 
 	local total = #roots
 	for i, r in ipairs(roots) do
-		if bytes > MAX_BYTES then break end
+		if stats.truncated then break end
 		pcall(dumpRoot, r, 0)
 		if i % 2 == 0 or i == total then
 			progress(0.15 + 0.75 * (i / math.max(total, 1)), ("serializing %d/%d  ·  %s"):format(i, total, human(bytes)))
 		end
 	end
-	push("</roblox>")
+	pushHard("</roblox>")
+
 	local xml = table.concat(buffer)
 	buffer = {}
 	return xml
 end
 
---==================== export ====================
-local function dumpName()
-	return ("GameGrabber_%d_%d.rbxlx"):format(game.PlaceId, os.time())
-end
-
-local function trySaveInstance(path)
-	local saver = rawget(_G, "saveinstance") or (syn and syn.saveinstance)
-	if not saver then return false end
-	local full = {
-		FileName = path, SavePlayers = true, IsolatePlayers = false,
-		MaxSize = 1024 * 1024 * 1024, MaxThreads = 8, ShowStatus = false,
-		SafeMode = false, IgnoreSpecialProperties = false, IgnoreDefaultProps = false,
-		ScriptMode = "Decompile",
-	}
-	if pcall(saver, full) then return true end
-	if pcall(saver, { FileName = path, SavePlayers = true, MaxSize = 1024 * 1024 * 1024 }) then return true end
-	if pcall(saver, path) then return true end
-	return false
-end
-
-local function exportGame()
-	local path = "GameGrabber_" .. os.time() .. math.random(1000, 9999) .. ".rbxlx"
-	local hasFiles = writefile and isfile and readfile
-
-	if hasFiles and trySaveInstance(path) then
-		local stable, last, waited = 0, -1, 0
-		while waited < 600 do
-			task.wait(0.2)
-			waited = waited + 0.2
-			if isfile(path) then
-				local sz = getfilesize and getfilesize(path) or 0
-				if sz == last then stable = stable + 1 else stable = 0 end
-				last = sz
-				progress(math.min(0.9, 0.1 + (sz / (sz + 40 * 1048576)) * 0.8), ("saveinstance  ·  %s"):format(human(sz)))
-				if stable >= 6 and sz > 0 then break end
-			end
-		end
-		if isfile(path) and (getfilesize and getfilesize(path) or 1) > 0 then
-			local data = readfile(path)
-			pcall(delfile, path)
-			return data, "saveinstance"
-		end
-		pcall(delfile, path)
+--==================== validation ====================
+local function validateXML(xml)
+	local errs, notes = {}, {}
+	if not xml:find("^%s*<?xml") and not xml:find("^%s*<roblox") then
+		return { "not an xml document" }, notes
 	end
+	if not xml:match("</roblox>%s*$") then errs[#errs + 1] = "missing closing root tag" end
 
-	local xml = buildXML()
-	progress(0.92, ("serialized %s"):format(human(#xml)))
-	return xml, "manual"
-end
+	local open, close = 0, 0
+	for _ in xml:gmatch("<Item ") do open = open + 1 end
+	for _ in xml:gmatch("</Item>") do close = close + 1 end
+	if open ~= close then errs[#errs + 1] = ("unbalanced item tags %d/%d"):format(open, close) end
 
---==================== upload ====================
-local function upload(data)
-	local boundary = "----GameGrabber" .. math.random(100000, 999999)
-	local body = table.concat({
-		"--", boundary, "\r\n",
-		'Content-Disposition: form-data; name="reqtype"', "\r\n\r\n",
-		"fileupload", "\r\n",
-		"--", boundary, "\r\n",
-		'Content-Disposition: form-data; name="time"', "\r\n\r\n",
-		expiry, "\r\n",
-		"--", boundary, "\r\n",
-		'Content-Disposition: form-data; name="fileToUpload"; filename="', dumpName(), '"', "\r\n",
-		"Content-Type: application/octet-stream", "\r\n\r\n",
-		data, "\r\n",
-		"--", boundary, "--", "\r\n",
-	})
-	local ticker = task.spawn(function()
-		local t = 0
-		while busy do
-			t = t + 0.1
-			progress(math.min(0.97, 0.93 + (t / (t + 25)) * 0.06), ("uploading %s..."):format(human(#data)))
-			task.wait(0.1)
-		end
-	end)
-	local code, res = httpPost(
-		"https://litterbox.catbox.moe/resources/internals/api.php",
-		body,
-		{ ["Content-Type"] = "multipart/form-data; boundary=" .. boundary }
-	)
-	pcall(task.cancel, ticker)
-	if code ~= 200 or not res or not res:find("^https?://") then
-		return nil, ("HTTP %s: %s"):format(tostring(code), tostring(res):sub(1, 160))
-	end
-	return (res:gsub("%s+$", ""))
-end
+	local pOpen, pClose = 0, 0
+	for _ in xml:gmatch("<Properties>") do pOpen = pOpen + 1 end
+	for _ in xml:gmatch("</Properties>") do pClose = pClose + 1 end
+	if pOpen ~= pClose then errs[#errs + 1] = ("unbalanced property tags %d/%d"):format(pOpen, pClose) end
+	if pOpen ~= open then errs[#errs + 1] = ("%d item(s) without properties"):format(open - pOpen) end
 
---==================== ui ====================
-local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(900, 700)
-local winW = math.clamp(vp.X * (isMobile and 0.94 or 0.62), 320, 620)
-local winH = math.clamp(vp.Y * (isMobile and 0.78 or 0.72), 300, 540)
-
-local Window = WindUI:CreateWindow({
-	Title = "GameGrabber",
-	Icon = "download",
-	Author = "rnxl",
-	Folder = "GameGrabber",
-	Size = UDim2.fromOffset(winW, winH),
-	Theme = "Dark",
-	Transparent = true,
-	HideSearchBar = isMobile,
-	SideBarWidth = isMobile and 132 or 190,
-})
-
-Window:EditOpenButton({
-	Title = "Grab",
-	Icon = "download",
-	CornerRadius = UDim.new(0, 18),
-	Color = ColorSequence.new(Color3.fromHex("6C5CE7"), Color3.fromHex("8E7CFF")),
-	Draggable = true,
-})
-
-local Tab = Window:Tab({ Title = "Dump", Icon = "download" })
-
-Tab:Paragraph({
-	Title = "GameGrabber",
-	Desc = "Pulls every readable instance, property and script into a single file, stamps each script with a header, then mirrors it to litterbox. Client side only: anything living purely on the server is only present if it leaked into nil or was already loaded.",
-})
-
-do
-	local ok, obj = pcall(function() return Tab:ProgressBar({ Title = "Progress", Value = 0, Max = 100 }) end)
-	if ok and obj then
-		local statusPara = Tab:Paragraph({ Title = "Status", Desc = "idle" })
-		barSet = function(f, txt)
-			pcall(function() obj:Set(f * 100) end)
-			pcall(function() statusPara:SetDesc(txt or "") end)
-		end
-	else
-		local p = Tab:Paragraph({ Title = "Status", Desc = "" })
-		barSet = function(f, txt)
-			local n = math.floor(f * 16)
-			local s = string.rep("#", n) .. string.rep("-", 16 - n) .. ("  %d%%"):format(math.floor(f * 100))
-			pcall(function() p:SetDesc(s .. "\n" .. (txt or "")) end)
-		end
-	end
-end
-
-Tab:Section({ Title = "Header" })
-
-Tab:Toggle({
-	Title = "Stamp every script",
-	Desc = "Prepends the header to each script source",
-	Value = true,
-	Callback = function(v) markEnabled = v end,
-})
-
-Tab:Input({
-	Title = "Credit",
-	Placeholder = "github.com/you/tool.lua",
-	Value = markText,
-	Callback = function(v)
-		if v and v ~= "" then markText = v end
-	end,
-})
-
-Tab:Section({ Title = "Options" })
-
-Tab:Dropdown({
-	Title = "Link lifetime",
-	Desc = "how long the link stays alive",
-	Values = { "1h", "12h", "24h", "72h" },
-	Value = "24h",
-	Callback = function(v) expiry = v end,
-})
-
-Tab:Toggle({
-	Title = "Include nil instances",
-	Desc = "server objects that leaked into nil, often server scripts",
-	Value = true,
-	Callback = function(v) wantNil = v end,
-})
-
-Tab:Toggle({
-	Title = "Include loaded modules",
-	Desc = "ModuleScripts currently loaded in memory",
-	Value = true,
-	Callback = function(v) wantModules = v end,
-})
-
-Tab:Toggle({
-	Title = "Anchor all parts",
-	Desc = "stops the map collapsing when you open it",
-	Value = false,
-	Callback = function(v) forceAnchor = v end,
-})
-
-Tab:Toggle({
-	Title = "Export only",
-	Desc = "skip the upload, save to the workspace folder",
-	Value = false,
-	Callback = function(v) exportOnly = v end,
-})
-
-Tab:Section({ Title = "Run" })
-
-Tab:Button({
-	Title = "Start",
-	Desc = "dump everything and get a link",
-	Icon = "upload",
-	Callback = function()
-		if busy then return end
-		busy = true
-		progress(0.02, "starting...")
-		notify("Working", "dumping, this takes a while on big maps", "blue")
-		task.spawn(function()
-			local ok, data, method = pcall(exportGame)
-			if not ok or not data or #data < 300 then
-				busy = false
-				progress(0, "failed")
-				notify("Export failed", "could not read game data", "red")
-				return
-			end
-
-			local stamped = 0
-			if markEnabled and markText ~= "" then
-				local okw, marked, n = pcall(injectWatermark, data)
-				if okw and marked then
-					data, stamped = marked, (n or 0)
-				end
-			end
-			progress(0.94, ("stamped %d script(s)"):format(stamped))
-
-			if exportOnly then
-				local name = dumpName()
-				local saved = writefile and pcall(writefile, name, data)
-				busy = false
-				progress(1, ("saved %s"):format(human(#data)))
-				if saved then
-					notify("Saved", ("%s via %s · %d stamped -> %s"):format(human(#data), method, stamped, name), "green")
-				else
-					notify("Save failed", "no writefile in this executor", "red")
-				end
-				return
-			end
-
-			local url, err = upload(data)
-			busy = false
-			if not url then
-				progress(0, "upload failed")
-				notify("Upload failed", err, "red")
-				return
-			end
-			lastLink = url
-			progress(1, "done")
-			pcall(function() linkBox:SetValue(url) end)
-			local copied = copy(url)
-			notify("Done", (copied and "link copied · " or "link ready · ") .. stamped .. " stamped · " .. url, "green")
-		end)
-	end,
-})
-
-Tab:Section({ Title = "Result" })
-
-linkBox = Tab:Input({
-	Title = "Download link",
-	Placeholder = "appears here",
-	Value = "",
-})
-
-Tab:Button({
-	Title = "Copy link",
-	Desc = "copy the last link to the clipboard",
-	Icon = "copy",
-	Callback = function()
-		if lastLink == "" then
-			notify("Nothing yet", "run a dump first", "orange")
-		elseif copy(lastLink) then
-			notify("Copied", lastLink, "green")
-		else
-			notify("No clipboard", "long-press the link field to copy manually", "orange")
-		end
-	end,
-})
-
-Tab:Paragraph({
-	Title = "Notes",
-	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB cap.",
-})
-
-Window:SelectTab(1)
-notify("Ready", "options set, hit Start", "green")
+	local cOpen, cClose = 0, 0
+	for _ in xml:gmatch("<!%[CDATA%[") do c
