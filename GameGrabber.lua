@@ -5,26 +5,16 @@
 
 	execute in-game. mobile + pc.
 
-	This revision fixes four reported issues:
-	1. Asset accounting: assetsSaved now means "actually written to disk"; new
-	   stats.assetsFetched counts successful downloads (even when writefile is
-	   missing), stats.assetsInvalid counts responses that failed validation.
-	   The report reads "assets N written, M fetched (not written), K invalid,
-	   L failed, J skipped / T found" with zero buckets omitted.
-	2. saveinstance verification: trySaveInstance no longer trusts pcall's
-	   boolean. It waits up to 3 s for the file to appear and be non-empty via
-	   isfile/getfilesize after each attempt, cleans up partial files, and only
-	   returns true when a real file exists. exportGame's post-save wait loop
-	   was shortened from 120 s to 12 s because the file is already verified.
-	3. Size doc: the Notes paragraph said "400 MB hard cap" while MAX_BYTES is
-	   2 GB. Both the Notes paragraph and any other mention now say 2 GB, and
-	   the constants section is the single source of truth.
-	4. Asset validation: every downloaded payload is checked before write.
-	   HTML/Cloudflare error pages, JSON error responses, and wrong-magic bytes
-	   are rejected. Images must start with PNG/JPG/GIF/KTX2 magic, meshes with
-	   FMD/fmd or gzip or version-prefixed text, sounds with OggS/ID3/RIFF.
-	   "other" kind accepts > 256 bytes only if not an error page. assetIdsIn
-	   now rejects id "0" and dedupes within a string.
+	This revision fixes the "scripts contain only the watermark" bug:
+	1. trySaveInstance now only accepts results from configs that request
+	   ScriptMode="Decompile". Previous fallbacks without it wrote empty Source
+	   for every script; injectWatermark then prepended the header to empty
+	   CDATA, producing watermark-only scripts.
+	2. injectWatermark now uses a pattern that requires at least one non-]
+	   character after <![CDATA[ so empty source is never watermarked.
+	3. Empty sources get an explicit "-- [GameGrabber] empty source" marker
+	   instead, so opening a script in Studio shows why it is empty.
+	4. Empty source count is surfaced in the report summary.
 ]]
 
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -79,16 +69,17 @@ local lastLink = ""
 local markEnabled = true
 local markText = "github.com/rnxl/GameGrabber.lua"
 
--- single source of truth for caps
-local MAX_BYTES = 2 * 1024 * 1024 * 1024         -- 2 GB hard cap on XML payload
+local MAX_BYTES = 2 * 1024 * 1024 * 1024
 local TAIL_RESERVE = 2 * 1024 * 1024
 local SOFT_LIMIT = MAX_BYTES - TAIL_RESERVE
 local MAX_PROP_BYTES = 8 * 1024 * 1024
 
 local MAX_ASSET_COUNT = 10000
-local MAX_ASSET_BYTES = 256 * 1024 * 1024        -- 256 MB per asset
-local MAX_ASSET_TOTAL = 1024 * 1024 * 1024       -- 1 GB total assets
-local PACKAGE_LIMIT = 2 * 1024 * 1024 * 1024     -- 2 GB package
+local MAX_ASSET_BYTES = 256 * 1024 * 1024
+local MAX_ASSET_TOTAL = 1024 * 1024 * 1024
+local PACKAGE_LIMIT = 2 * 1024 * 1024 * 1024
+
+local EMPTY_SOURCE_MARKER = "-- [GameGrabber] empty source: this script had no readable Source (executor limitation or saveinstance could not decompile)\n"
 
 --==================== pacing ====================
 local INTENSITY = {
@@ -118,13 +109,14 @@ local function resetStats()
 		dropped = {}, failedRead = 0, refMiss = 0, truncated = false, emitted = 0, skippedBone = 0,
 		openItem = 0, closeItem = 0, openProp = 0, closeProp = 0,
 		assetsFound = 0,
-		assetsSaved = 0,     -- written to disk
-		assetsFetched = 0,   -- downloaded successfully (>= assetsSaved)
-		assetsInvalid = 0,   -- downloaded but failed validation
-		assetsFailed = 0,    -- download failed
-		assetsSkipped = 0,   -- skipped for count/total/large reasons
+		assetsSaved = 0,
+		assetsFetched = 0,
+		assetsInvalid = 0,
+		assetsFailed = 0,
+		assetsSkipped = 0,
 		assetsBytes = 0,
 		skippedService = 0,
+		emptySource = 0,
 	}
 	skippedBones = {}
 	skippedServices = {}
@@ -411,7 +403,6 @@ local function isNonPlaceService(inst)
 end
 
 --==================== asset collection ====================
--- reject id "0" (Roblox uses it as "no asset") and dedupe within one string
 local function assetIdsIn(s)
 	local ids, seen = {}, {}
 	for id in s:gmatch("rbxassetid://(%d+)") do
@@ -531,7 +522,6 @@ local function scanInstanceAssets(inst)
 end
 
 --==================== asset validation ====================
--- Rejects HTML / JSON error pages and wrong-magic bytes before write.
 local function looksLikeErrorPage(data)
 	if #data < 64 then return true end
 	local head = data:sub(1, 256)
@@ -581,7 +571,6 @@ local function validateAssetBytes(data, kind)
 		return false, "too small"
 	end
 
-	-- other: accept anything non-error above 256 bytes
 	if #data > 256 then return true end
 	return false, "too small"
 end
@@ -616,7 +605,7 @@ local function isEmittable(inst)
 	return false
 end
 
---==================== watermark ====================
+--==================== watermark + empty-source marker ====================
 local function buildMark()
 	local credit = "-- dumped with GameGrabber — " .. markText:gsub("[\r\n]+", " ")
 	local name = tostring(game.Name or "unknown"):gsub("[\r\n]+", " ")
@@ -626,10 +615,24 @@ local function buildMark()
 	return credit .. "\n" .. info .. "\n-- keep this header if you reupload\n"
 end
 
+-- Only prepend watermark when the CDATA has at least one non-] character after
+-- the opening tag. Empty CDATA (<![CDATA[]]>) is skipped here; markEmptySources
+-- handles it afterwards.
 local function injectWatermark(xml)
 	if not markEnabled or markText == "" then return xml, 0 end
 	local safe = buildMark():gsub("%%", "%%%%"):gsub("]]>", "]]]]><![CDATA[>")
-	local out, n = xml:gsub('(<ProtectedString name="Source">%s*<!%[CDATA%[)', "%1" .. safe)
+	local out, n = xml:gsub('(<ProtectedString name="Source"><!%[CDATA%[)([^]])', "%1" .. safe .. "%2")
+	return out, n or 0
+end
+
+-- Replace empty Source CDATA with an explicit marker so opening the script in
+-- Studio shows why it is empty.
+local function markEmptySources(xml)
+	local marker = EMPTY_SOURCE_MARKER:gsub("%%", "%%%%")
+	local out, n = xml:gsub(
+		'<ProtectedString name="Source"><!%[CDATA%[%]%]></ProtectedString>',
+		'<ProtectedString name="Source"><![CDATA[' .. marker .. ']]></ProtectedString>'
+	)
 	return out, n or 0
 end
 
@@ -912,14 +915,15 @@ local function buildReadmeText()
 		"  index.txt       - one line per asset",
 		"  assets/         - raw bytes fetched from Roblox asset delivery",
 		"",
+		"Scripts whose Source could not be read carry an explicit",
+		"\"-- [GameGrabber] empty source\" marker instead of the standard header.",
+		"",
 		"Re-upload a file to Roblox for a new id, or load it in an executor",
 		"with getcustomasset(path) and swap the Content property.",
 		"",
 		"Manual fetch (public assets, no cookie):",
 		"  curl -L -H 'Accept-Encoding: identity' 'https://assetdelivery.roblox.com/v1/asset/?id=<id>' -o <id>.bin",
 		"Mesh full fidelity uses headers AssetFormat: fmd and Roblox-AssetFormat: fmd.",
-		"",
-		"manifest.json fields: id, kind, status, bytes, file, url, error, sources[].",
 	}, "\n")
 end
 
@@ -1483,7 +1487,9 @@ local function zipName()
 	return ("GameGrabber_%d_%d.zip"):format(game.PlaceId, os.time())
 end
 
--- saveinstance verification: trust file presence, not pcall's boolean.
+-- Only accept saveinstance results from configs that request
+-- ScriptMode="Decompile". Fallback configs without it write empty Source
+-- for every script, which is what caused watermark-only scripts.
 local function trySaveInstance(path)
 	local saver = rawget(_G, "saveinstance") or (syn and syn.saveinstance)
 	if not saver then return false end
@@ -1523,8 +1529,7 @@ local function trySaveInstance(path)
 			SafeMode = false, IgnoreSpecialProperties = false, IgnoreDefaultProps = false,
 			ScriptMode = "Decompile",
 		},
-		{ FileName = path, SavePlayers = true, MaxSize = 1024 * 1024 * 1024, MaxThreads = threads },
-		path,
+		{ FileName = path, MaxThreads = threads, ScriptMode = "Decompile" },
 	}
 
 	for _, arg in ipairs(candidates) do
@@ -1543,7 +1548,6 @@ local function exportGame()
 	local hasFiles = writefile and isfile and readfile
 
 	if hasFiles and trySaveInstance(path) then
-		-- file already exists and is non-empty; wait briefly for size to settle
 		local stable, last, waited = 0, -1, 0
 		while waited < 12 and not closed do
 			task.wait(0.2)
@@ -1993,7 +1997,7 @@ end
 --==================== ui build ====================
 safeParagraph({
 	Title = "GameGrabber",
-	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script, validates the result, captures every referenced texture/mesh/asset into an assets folder with a manifest, packages the whole thing into a zip, then uploads it to a chain of file hosts with per-host size gates. Client-only services (UserGameSettings, UserInputService, CoreGui, ...) are skipped so Studio opens the dump cleanly. Downloaded assets are validated (PNG/JPG/GIF/KTX2/FMD/OggS magic, HTML/JSON error pages rejected) before write. Closing the window wipes every buffer and reference this script holds.",
+	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script, validates the result, captures every referenced texture/mesh/asset into an assets folder with a manifest, packages the whole thing into a zip, then uploads it to a chain of file hosts with per-host size gates. Client-only services are skipped. Downloaded assets are validated before write. Scripts with empty Source get an explicit empty-source marker instead of the standard watermark so the user knows the executor could not read them. Closing the window wipes every buffer and reference this script holds.",
 })
 
 do
@@ -2037,7 +2041,7 @@ safeSection("Header")
 
 safeToggle({
 	Title = "Stamp every script",
-	Desc = "Prepends the header to each script source",
+	Desc = "Prepends the header to each script source with content; empty sources get an explicit marker",
 	Value = true,
 	Callback = function(v) markEnabled = v end,
 })
@@ -2128,10 +2132,19 @@ safeButton({
 			end
 
 			local stamped = 0
-			if markEnabled and markText ~= "" then
-				local okw, marked, n = pcall(injectWatermark, data)
-				if okw and marked then data, stamped = marked, (n or 0) end
+			local emptyMarked = 0
+			if markEnabled then
+				if markText ~= "" then
+					local okw, marked, n = pcall(injectWatermark, data)
+					if okw and marked then data, stamped = marked, (n or 0) end
+				end
+				local oke, emarked, en = pcall(markEmptySources, data)
+				if oke and emarked then data, emptyMarked = emarked, (en or 0) end
 			end
+			if emptyMarked > 0 then
+				print(("[GameGrabber] marked %d empty source(s) — executor could not read Source for those scripts"):format(emptyMarked))
+			end
+
 			progress(0.94, "validating")
 			task.wait()
 			if closed then busy = false return end
@@ -2184,12 +2197,19 @@ safeButton({
 			if stats.skippedService > 0 then
 				summary = summary .. (" · skipped %d non-place service(s)"):format(stats.skippedService)
 			end
+			if emptyMarked > 0 then
+				summary = summary .. (" · %d empty source(s)"):format(emptyMarked)
+			end
 			local aSum = assetsSummary()
 			if aSum then summary = summary .. " · " .. aSum end
 			if data:sub(1, 8) == "<roblox!" then
 				summary = summary .. " · binary"
 			end
 			if setReport then setReport(summary) end
+
+			if emptyMarked > 0 then
+				notify("Empty sources", ("%d script(s) had no readable Source — marked with '-- [GameGrabber] empty source'"):format(emptyMarked), "orange")
+			end
 
 			if exportOnly then
 				local name = dumpName()
@@ -2301,7 +2321,7 @@ safeButton({
 
 safeParagraph({
 	Title = "Notes",
-	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 2 GB hard cap on XML. 1 GB total assets, 256 MB per asset. Bones whose parent is not a BasePart or Bone are skipped. Client-only services (UserGameSettings, UserInputService, GuiService, VRService, ContextActionService, HapticService, VirtualInputManager, VirtualUser, CoreGui, StudioService, MessageBusService, CaptureService, ...) are skipped so Studio opens the dump cleanly. Downloaded assets are validated against image/mesh/sound magic bytes; HTML/JSON error pages are rejected. Upload chain: gofile.io (10 GB) -> Temp.sh (4 GB) -> Litterbox (1 GB) -> 0x0.st (512 MB) -> Catbox (200 MB) -> TempFile.org (100 MB) -> tmpfiles (100 MB) -> Uguu (128 MB). Hosts smaller than the payload are skipped. Closing the window wipes in-memory state; downloaded files stay on disk.",
+	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 2 GB hard cap on XML. 1 GB total assets, 256 MB per asset. Bones whose parent is not a BasePart or Bone are skipped. Client-only services are skipped so Studio opens the dump cleanly. Downloaded assets are validated against image/mesh/sound magic bytes; HTML/JSON error pages are rejected. Scripts with empty Source (executor could not read/decompile) are marked with '-- [GameGrabber] empty source' instead of getting the standard watermark; the summary reports how many. Upload chain: gofile.io (10 GB) -> Temp.sh (4 GB) -> Litterbox (1 GB) -> 0x0.st (512 MB) -> Catbox (200 MB) -> TempFile.org (100 MB) -> tmpfiles (100 MB) -> Uguu (128 MB). Hosts smaller than the payload are skipped. Closing the window wipes in-memory state; downloaded files stay on disk.",
 })
 
 pcall(function() Window:SelectTab(1) end)
