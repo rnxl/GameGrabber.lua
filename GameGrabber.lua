@@ -5,25 +5,23 @@
 
 	execute in-game. mobile + pc.
 
-	Review (this revision):
-	- pushHard: skip large content after SOFT_LIMIT or when a large push would
-	  cross MAX_BYTES, so closure tags always fit within the 400 MB hard cap;
-	  small tags always write so tag balance is preserved.
-	- validateXML: skip CDATA and comment blocks during the <Item> and <Ref>
-	  scans; use the in-process openItem/closeItem/openProp/closeProp counters
-	  as the authoritative tag balance, string scan only for referent dupes,
-	  empty class, dangling Refs and CDATA balance.
-	- injectWatermark: escape the CDATA terminator in markText so user input
-	  cannot break the CDATA wrapper.
-	- isValidBoneParent: wrap Parent and IsA in pcall; skip destroyed instances.
-	- skippedBone: tracked in a set so assignRefs and dumpRoot cannot double-count.
-	- assignRefs: breathe() + closed check inside the child loop.
-	- httpPost: normalize StatusCode to number and body to string; also accept
-	  status / bodyString / success variants.
-	- tmpfiles.org URL rewrite anchored to start of URL.
-	- 0x0.st gets a descriptive User-Agent; other services keep the browser UA.
-	- dumpRoot: direct recursive call (no per-child pcall) so a child throw
-	  propagates to the root-level pcall and cannot leave an unbalanced tag.
+	This revision:
+	- Adds asset capture. Every rbxassetid referenced by any serialized property
+	  (including Source text, SurfaceAppearance maps, Sky textures, SoundId,
+	  MeshId, TextureID, Image, AnimationId) is collected and fetched from
+	  Roblox asset delivery into a GameGrabber_<place>_<time>/assets folder.
+	  A manifest.json maps id -> kind, file, bytes, and the instances/properties
+	  that referenced it.
+	- Fetch order: v2 assetId metadata -> signed CDN location, then v1 asset
+	  redirect, then v1 default without format headers. Meshes request the fmd
+	  format header first.
+	- getinstances() and CoreGui are added to the root set so the dump covers
+	  the whole client-side instance heap, not only services, nil and modules.
+	- Large pushes are skipped after SOFT_LIMIT or when a large push would cross
+	  MAX_BYTES, so closure tags always fit under the hard cap.
+	- Tag balance is read from in-process counters, not by rescanning the payload.
+	- The CDATA terminator is escaped in watermark text.
+	- dumpRoot pairs open and close tags atomically and uses direct recursion.
 ]]
 
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -72,6 +70,7 @@ local exportOnly = false
 local forceAnchor = false
 local wantNil = true
 local wantModules = true
+local grabAssets = true
 local lastLink = ""
 local markEnabled = true
 local markText = "github.com/rnxl/GameGrabber.lua"
@@ -80,6 +79,10 @@ local MAX_BYTES = 400 * 1024 * 1024
 local TAIL_RESERVE = 2 * 1024 * 1024
 local SOFT_LIMIT = MAX_BYTES - TAIL_RESERVE
 local MAX_PROP_BYTES = 8 * 1024 * 1024
+
+local MAX_ASSET_COUNT = 4000
+local MAX_ASSET_BYTES = 64 * 1024 * 1024
+local MAX_ASSET_TOTAL = 256 * 1024 * 1024
 
 --==================== pacing ====================
 local INTENSITY = {
@@ -100,12 +103,17 @@ end
 
 local stats
 local skippedBones = {}
+local assetMap, assetOrder = {}, {}
+local assetsRoot = nil
+
 local function resetStats()
 	stats = {
 		dropped = {}, failedRead = 0, refMiss = 0, truncated = false, emitted = 0, skippedBone = 0,
 		openItem = 0, closeItem = 0, openProp = 0, closeProp = 0,
+		assetsFound = 0, assetsSaved = 0, assetsFailed = 0, assetsSkipped = 0, assetsBytes = 0,
 	}
 	skippedBones = {}
+	assetMap, assetOrder = {}, {}
 end
 resetStats()
 
@@ -181,6 +189,117 @@ local function copy(text)
 	return false
 end
 
+--==================== asset collection ====================
+-- Any string property that carries rbxassetid:// or ?id= is an asset reference.
+local function assetIdsIn(s)
+	local ids = {}
+	for id in s:gmatch("rbxassetid://(%d+)") do ids[#ids + 1] = id end
+	for id in s:gmatch("[%?&]id=(%d+)") do ids[#ids + 1] = id end
+	return ids
+end
+
+local function assetKindFor(class, prop)
+	local p = tostring(prop):lower()
+	if p:find("mesh", 1, true) then return "mesh" end
+	if p:find("sound", 1, true) then return "sound" end
+	if p:find("animation", 1, true) then return "animation" end
+	if p:find("texture", 1, true) or p:find("image", 1, true)
+		or p:find("colormap", 1, true) or p:find("normalmap", 1, true)
+		or p:find("roughnessmap", 1, true) or p:find("metalnessmap", 1, true)
+		or p:find("skybox", 1, true) or p:find("sun", 1, true)
+		or p:find("moon", 1, true) then
+		return "image"
+	end
+	local c = tostring(class)
+	if c == "MeshPart" or c == "SpecialMesh" then return "mesh" end
+	return "other"
+end
+
+local function instPath(inst)
+	local parts = {}
+	local cur = inst
+	for _ = 1, 32 do
+		if not cur or cur == game then break end
+		local okn, name = pcall(function() return cur.Name end)
+		if not okn or not name then break end
+		parts[#parts + 1] = tostring(name)
+		local okp, p = pcall(function() return cur.Parent end)
+		if not okp then break end
+		cur = p
+	end
+	local out = {}
+	for i = #parts, 1, -1 do out[#out + 1] = parts[i] end
+	return table.concat(out, "/")
+end
+
+local function recordAsset(id, kind, inst, prop)
+	local a = assetMap[id]
+	if not a then
+		a = { id = id, kind = kind or "other", sources = {}, status = "pending", bytes = 0, file = "", url = "", err = "" }
+		assetMap[id] = a
+		assetOrder[#assetOrder + 1] = id
+		stats.assetsFound = stats.assetsFound + 1
+	end
+	if kind and kind ~= "other" and a.kind == "other" then a.kind = kind end
+	if #a.sources < 12 and inst then
+		local okc, cls = pcall(function() return inst.ClassName end)
+		local okn, name = pcall(function() return inst.Name end)
+		local okp, path = pcall(instPath, inst)
+		a.sources[#a.sources + 1] = {
+			class = okc and tostring(cls) or "?",
+			name = okn and tostring(name) or "?",
+			path = okp and tostring(path) or "",
+			prop = tostring(prop),
+		}
+	end
+end
+
+local function assetFromValue(v, inst, prop)
+	local t = typeof(v)
+	if t ~= "string" and t ~= "ProtectedString" and t ~= "Content" then return end
+	local s = tostring(v)
+	if s == "" then return end
+	if not (s:find("rbxassetid://", 1, true) or s:find("id=", 1, true)) then return end
+	local okc, cls = pcall(function() return inst.ClassName end)
+	local kind = assetKindFor(okc and cls or "?", prop)
+	for _, id in ipairs(assetIdsIn(s)) do
+		recordAsset(id, kind, inst, prop)
+	end
+end
+
+-- Curated asset-bearing classes, used when GetProperties is unavailable.
+local ASSET_PROPS = {
+	{ class = "MeshPart", props = { "MeshId", "TextureID" } },
+	{ class = "SpecialMesh", props = { "MeshId", "TextureID" } },
+	{ class = "Decal", props = { "Texture" } },
+	{ class = "Texture", props = { "Texture" } },
+	{ class = "SurfaceAppearance", props = { "ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap" } },
+	{ class = "MaterialVariant", props = { "ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap" } },
+	{ class = "Sky", props = { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp", "SunTextureId", "MoonTextureId" } },
+	{ class = "ParticleEmitter", props = { "Texture" } },
+	{ class = "Trail", props = { "Texture" } },
+	{ class = "Beam", props = { "Texture" } },
+	{ class = "ImageLabel", props = { "Image" } },
+	{ class = "ImageButton", props = { "Image" } },
+	{ class = "ImageHandleAdornment", props = { "Image" } },
+	{ class = "Sound", props = { "SoundId" } },
+	{ class = "Animation", props = { "AnimationId" } },
+}
+
+local function scanInstanceAssets(inst)
+	for _, entry in ipairs(ASSET_PROPS) do
+		local ok, isA = pcall(function() return inst:IsA(entry.class) end)
+		if ok and isA then
+			for _, prop in ipairs(entry.props) do
+				local okv, v = pcall(readProp, inst, prop)
+				if okv and v ~= nil then
+					pcall(assetFromValue, v, inst, prop)
+				end
+			end
+		end
+	end
+end
+
 --==================== bone validity ====================
 local function isValidBoneParent(inst)
 	local ok, p = pcall(function() return inst.Parent end)
@@ -191,7 +310,9 @@ local function isValidBoneParent(inst)
 end
 
 local function isEmittable(inst)
-	if inst.ClassName ~= "Bone" then return true end
+	local ok, cls = pcall(function() return inst.ClassName end)
+	if not ok or not cls then return false end
+	if cls ~= "Bone" then return true end
 	if isValidBoneParent(inst) then return true end
 	if not skippedBones[inst] then
 		skippedBones[inst] = true
@@ -221,7 +342,7 @@ end
 local barSet
 local function progress(f, txt)
 	if closed then return end
-	f = math.clamp(f or 0, 0, 1)
+	f = math.clamp(f or 0, 1, 1)
 	if barSet then pcall(barSet, f, txt) end
 end
 
@@ -237,6 +358,262 @@ local function pushHard(s)
 	buffer[#buffer + 1] = s
 	bytes = bytes + len
 	if bytes >= SOFT_LIMIT then stats.truncated = true end
+end
+
+--==================== asset download ====================
+local function httpGetBinary(url, headers)
+	local h = { ["Accept-Encoding"] = "identity", ["User-Agent"] = UA }
+	if headers then for k, v in pairs(headers) do h[k] = v end end
+	local fns = { rawget(_G, "request"), rawget(_G, "http_request"), syn and syn.request, http and http.request }
+	for _, fn in ipairs(fns) do
+		if type(fn) == "function" then
+			local ok, res = pcall(fn, { Url = url, Method = "GET", Headers = h })
+			if ok and type(res) == "table" then
+				local code = tonumber(
+					res.StatusCode
+					or (res.Status and res.Status.Code)
+					or (res.status and res.status)
+					or (res.success and 200)
+				) or 0
+				local body = res.Body or res.body or res.BodyString or res.bodyString or ""
+				if type(body) ~= "string" then body = tostring(body) end
+				if code >= 200 and code < 400 and #body > 0 then return code, body end
+				if code == 0 and #body > 0 then return 200, body end
+			end
+		end
+	end
+	local ok, body = pcall(function() return game:HttpGet(url) end)
+	if ok and type(body) == "string" and #body > 0 then return 200, body end
+	return nil, "no transport"
+end
+
+local function detectExt(data, kind)
+	local head = data:sub(1, 16)
+	if head:sub(1, 4) == "\137PNG" then return "png" end
+	if head:sub(1, 3) == "\255\216\255" then return "jpg" end
+	if head:sub(1, 4) == "GIF8" then return "gif" end
+	if head:sub(1, 4) == "\171KTX" then return "ktx2" end
+	if head:sub(1, 2) == "\31\139" then return "gz" end
+	if head:sub(1, 1) == "<" then return "xml" end
+	if head:sub(1, 3) == "FMD" or head:sub(1, 3) == "fmd" then return "fmd" end
+	if data:find("version", 1, true) and data:find("mesh", 1, true) then return "mesh" end
+	if kind == "mesh" then return "fmd" end
+	if kind == "image" then return "png" end
+	if kind == "sound" then return "ogg" end
+	if kind == "animation" then return "rbxm" end
+	return "bin"
+end
+
+local function fetchAssetBytes(id, kind)
+	local headers = {
+		["Accept-Encoding"] = "identity",
+		["Roblox-Place-Id"] = tostring(game.PlaceId),
+	}
+	local meshHeaders = {
+		["Accept-Encoding"] = "identity",
+		["Roblox-Place-Id"] = tostring(game.PlaceId),
+		["AssetFormat"] = "fmd",
+		["Roblox-AssetFormat"] = "fmd",
+	}
+	local h = headers
+	if kind == "mesh" then h = meshHeaders end
+
+	-- v2 metadata -> signed location
+	local code, body = httpGetBinary("https://assetdelivery.roblox.com/v2/assetId/" .. id, h)
+	if code and body then
+		if body:sub(1, 1) ~= "{" then return body, "v2-direct" end
+		local ok, data = pcall(HttpService.JSONDecode, HttpService, body)
+		if ok and type(data) == "table" then
+			local loc = data.location
+			if not loc and type(data.locations) == "table" and data.locations[1] then
+				loc = data.locations[1].location
+			end
+			if type(loc) == "string" and loc ~= "" then
+				local c2, b2 = httpGetBinary(loc, { ["Accept-Encoding"] = "identity" })
+				if c2 and b2 then return b2, loc end
+			end
+		end
+	end
+
+	-- v1 redirect with format headers
+	local code1, body1 = httpGetBinary("https://assetdelivery.roblox.com/v1/asset/?id=" .. id, h)
+	if code1 and body1 then
+		if body1:sub(1, 1) == "{" then
+			local ok, data = pcall(HttpService.JSONDecode, HttpService, body1)
+			if ok and type(data) == "table" and type(data.location) == "string" then
+				local c2, b2 = httpGetBinary(data.location, { ["Accept-Encoding"] = "identity" })
+				if c2 and b2 then return b2, data.location end
+			end
+		else
+			return body1, "v1"
+		end
+	end
+
+	-- v1 default, no format headers (works for many image and mesh assets)
+	local code3, body3 = httpGetBinary("https://assetdelivery.roblox.com/v1/asset/?id=" .. id, headers)
+	if code3 and body3 then
+		if body3:sub(1, 1) ~= "{" then return body3, "v1-default" end
+	end
+
+	return nil, "asset delivery refused"
+end
+
+local function assetsFolder()
+	if assetsRoot and assetsRoot ~= "" then return assetsRoot end
+	assetsRoot = ("GameGrabber_%d_%d"):format(game.PlaceId, os.time())
+	return assetsRoot
+end
+
+local function ensureFolder(path)
+	if type(makefolder) == "function" then
+		local ok, exists = pcall(function() return type(isfolder) == "function" and isfolder(path) end)
+		if not (ok and exists) then pcall(makefolder, path) end
+	end
+end
+
+local function downloadAssets()
+	local total = #assetOrder
+	if total == 0 then return end
+	local canWrite = type(writefile) == "function"
+	local dir = assetsFolder()
+	if canWrite then
+		ensureFolder(dir)
+		ensureFolder(dir .. "/assets")
+	end
+
+	local saved, failed, skipped, totalBytes = 0, 0, 0, 0
+	local processed = 0
+
+	for i, id in ipairs(assetOrder) do
+		if closed then break end
+		local a = assetMap[id]
+		if a then
+			if i > MAX_ASSET_COUNT then
+				a.status = "skipped-count"
+				skipped = skipped + 1
+			elseif totalBytes >= MAX_ASSET_TOTAL then
+				a.status = "skipped-total"
+				skipped = skipped + 1
+			else
+				local data, src = fetchAssetBytes(id, a.kind)
+				if data and #data > 0 then
+					if #data > MAX_ASSET_BYTES then
+						a.status = "skipped-large"
+						skipped = skipped + 1
+					else
+						totalBytes = totalBytes + #data
+						a.bytes = #data
+						a.url = tostring(src or "")
+						if canWrite then
+							local ext = detectExt(data, a.kind)
+							local rel = ("assets/%s.%s"):format(id, ext)
+							local okw = pcall(writefile, dir .. "/" .. rel, data)
+							if okw then
+								a.file = rel
+								a.status = "ok"
+								saved = saved + 1
+							else
+								a.status = "write-failed"
+								a.err = "writefile failed"
+								failed = failed + 1
+							end
+						else
+							a.status = "no-writefile"
+							saved = saved + 1
+						end
+					end
+				else
+					a.status = "failed"
+					a.err = tostring(src or "fetch failed")
+					failed = failed + 1
+				end
+			end
+		end
+
+		processed = processed + 1
+		if processed % 2 == 0 or processed == total then
+			progress(0.945 + 0.035 * (processed / math.max(total, 1)),
+				("assets %d/%d  ·  %s"):format(processed, total, human(totalBytes)))
+		end
+		breathe()
+		if processed % 8 == 0 then task.wait(0.05) end
+	end
+
+	stats.assetsSaved = saved
+	stats.assetsFailed = failed
+	stats.assetsSkipped = skipped
+	stats.assetsBytes = totalBytes
+end
+
+local function buildManifest()
+	local list = {}
+	for _, id in ipairs(assetOrder) do
+		local a = assetMap[id]
+		if a then
+			list[#list + 1] = {
+				id = id,
+				kind = a.kind,
+				status = a.status,
+				bytes = a.bytes or 0,
+				file = a.file or "",
+				url = a.url or "",
+				error = a.err or "",
+				sources = a.sources or {},
+			}
+		end
+	end
+	return {
+		tool = "GameGrabber",
+		placeId = game.PlaceId,
+		gameName = tostring(game.Name),
+		generatedAt = os.date("%Y-%m-%d %H:%M:%S"),
+		total = #list,
+		saved = stats.assetsSaved or 0,
+		failed = stats.assetsFailed or 0,
+		skipped = stats.assetsSkipped or 0,
+		bytes = stats.assetsBytes or 0,
+		assets = list,
+	}
+end
+
+local function writeManifest()
+	if type(writefile) ~= "function" or not HttpService or not HttpService.JSONEncode then return nil, nil end
+	local ok, json = pcall(function() return HttpService:JSONEncode(buildManifest()) end)
+	if not ok or type(json) ~= "string" then return nil, nil end
+	local dir = assetsFolder()
+	ensureFolder(dir)
+	local path = dir .. "/manifest.json"
+	pcall(writefile, path, json)
+
+	local lines = { "id\tkind\tstatus\tbytes\tfile" }
+	for _, id in ipairs(assetOrder) do
+		local a = assetMap[id]
+		if a then
+			lines[#lines + 1] = ("%s\t%s\t%s\t%d\t%s"):format(
+				a.id, a.kind, a.status, a.bytes or 0, a.file or ""
+			)
+		end
+	end
+	pcall(writefile, dir .. "/index.txt", table.concat(lines, "\n"))
+
+	local readme = table.concat({
+		"GameGrabber asset dump",
+		("place %d (%s)"):format(game.PlaceId, tostring(game.Name)),
+		"",
+		"The .rbxlx keeps original rbxassetid references.",
+		"Files in assets/ are raw bytes fetched from Roblox asset delivery.",
+		"Re-upload a file to Roblox for a new id, or load it in an executor",
+		"with getcustomasset(path) and swap the Content property.",
+		"",
+		"Manual fetch (public assets, no cookie):",
+		"  curl -L -H 'Accept-Encoding: identity' 'https://assetdelivery.roblox.com/v1/asset/?id=<id>' -o <id>.bin",
+		"Mesh full fidelity uses headers AssetFormat: fmd and Roblox-AssetFormat: fmd.",
+		"",
+		"manifest.json fields: id, kind, status, bytes, file, url, error, sources[].",
+	}, "\n")
+	pcall(writefile, dir .. "/README.txt", readme)
+
+	return path, json
 end
 
 --==================== referent pre-pass ====================
@@ -310,6 +687,14 @@ end
 
 local function emitProp(out, inst, prop, v)
 	local t = typeof(v)
+
+	-- asset capture: any string/content property that references an asset id
+	if t == "string" or t == "ProtectedString" or t == "Content" then
+		local s = tostring(v)
+		if s:find("rbxassetid://", 1, true) or s:find("id=", 1, true) then
+			pcall(assetFromValue, v, inst, prop)
+		end
+	end
 
 	if t == "string" or t == "ProtectedString" then
 		if prop == "Source" then
@@ -436,7 +821,8 @@ local function serializeProps(inst, out)
 		return
 	end
 	for class, props in pairs(CURATED) do
-		if inst:IsA(class) then
+		local okA, isA = pcall(function() return inst:IsA(class) end)
+		if okA and isA then
 			for _, prop in ipairs(props) do
 				if not emittedProps[prop] then
 					emittedProps[prop] = true
@@ -473,6 +859,11 @@ local function dumpRoot(inst, depth)
 	pushHard("</Properties>")
 	stats.closeProp = stats.closeProp + 1
 
+	-- fallback asset scan when GetProperties was unavailable for this class
+	if propCache[inst.ClassName] == false then
+		pcall(scanInstanceAssets, inst)
+	end
+
 	if not stats.truncated then
 		local ok, kids = pcall(readChildren, inst)
 		if ok and kids then
@@ -493,7 +884,7 @@ end
 local SERVICES = {
 	"Workspace", "Lighting", "ReplicatedFirst", "ReplicatedStorage", "StarterGui",
 	"StarterPack", "StarterPlayer", "SoundService", "MaterialService", "Teams",
-	"Chat", "TextChatService", "Players",
+	"Chat", "TextChatService", "Players", "CoreGui",
 }
 
 local function collectRoots()
@@ -503,7 +894,8 @@ local function collectRoots()
 		if not inst or rootSet[inst] then return end
 		if not isEmittable(inst) then return end
 		for other in pairs(rootSet) do
-			if inst:IsDescendantOf(other) then return end
+			local okd, isDesc = pcall(function() return inst:IsDescendantOf(other) end)
+			if okd and isDesc then return end
 		end
 		rootSet[inst] = true
 		roots[#roots + 1] = inst
@@ -512,6 +904,16 @@ local function collectRoots()
 	for _, name in ipairs(SERVICES) do
 		local ok, svc = pcall(game.GetService, game, name)
 		if ok and svc then add(svc) end
+	end
+
+	-- full client instance heap, when the executor exposes it
+	if getinstances then
+		local ok, list = pcall(getinstances)
+		if ok and type(list) == "table" then
+			for _, inst in ipairs(list) do
+				if inst ~= game then add(inst) end
+			end
+		end
 	end
 
 	if wantNil and getnilinstances then
@@ -915,12 +1317,12 @@ local UPLOAD_CHAIN = {
 	{ name = "Uguu",        fn = function(d, n) return uploadUguu(d, n) end },
 }
 
-local function upload(data)
-	local fileName = dumpName()
+local function upload(data, givenName)
+	local fileName = givenName or dumpName()
 	local errors = {}
 	for _, svc in ipairs(UPLOAD_CHAIN) do
 		if closed then return nil, "closed" end
-		progress(0.93, ("uploading %s -> %s..."):format(human(#data), svc.name))
+		progress(0.97, ("uploading %s -> %s..."):format(human(#data), svc.name))
 		local ok, url, err = pcall(svc.fn, data, fileName)
 		if closed then return nil, "closed" end
 		if ok and url and url:find("^https?://") then
@@ -1002,6 +1404,7 @@ onCleanup(function()
 	propCache = {}
 	bytes = 0
 	refId = 0
+	assetsRoot = nil
 	resetStats()
 end)
 
@@ -1078,7 +1481,7 @@ end
 --==================== ui build ====================
 safeParagraph({
 	Title = "GameGrabber",
-	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script with a header, validates the result, then tries a chain of file hosts until one returns a link. Bones with an illegal parent are skipped so Studio will load the dump. Closing the window wipes every buffer, file and reference this script holds.",
+	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script with a header, validates the result, captures every referenced texture/mesh/asset into an assets folder with a manifest, then tries a chain of file hosts until one returns a link. getinstances, nil instances and loaded modules are all included. Closing the window wipes every buffer and reference this script holds.",
 })
 
 do
@@ -1161,6 +1564,13 @@ safeToggle({
 })
 
 safeToggle({
+	Title = "Grab textures, meshes, models",
+	Desc = "downloads every rbxassetid referenced by the dump into an assets folder",
+	Value = true,
+	Callback = function(v) grabAssets = v end,
+})
+
+safeToggle({
 	Title = "Anchor all parts",
 	Desc = "stops the map collapsing when you open it",
 	Value = false,
@@ -1219,12 +1629,24 @@ safeButton({
 			task.wait()
 			if closed then busy = false return end
 
+			local manifestPath, manifestJson = nil, nil
+			if grabAssets then
+				progress(0.945, ("assets  ·  %d found"):format(#assetOrder))
+				task.wait()
+				downloadAssets()
+				if closed then busy = false return end
+				manifestPath, manifestJson = writeManifest()
+			end
+
 			local summary = ("kept %s · stamped %d · %s%s"):format(
 				human(#data), stamped, dropSummary(),
 				stats.truncated and " · truncated" or ""
 			) .. (noteText ~= "" and (" · " .. noteText) or "")
 			if stats.skippedBone > 0 then
 				summary = summary .. (" · skipped %d orphan bone(s)"):format(stats.skippedBone)
+			end
+			if stats.assetsFound and stats.assetsFound > 0 then
+				summary = summary .. (" · assets %d saved / %d found"):format(stats.assetsSaved or 0, stats.assetsFound)
 			end
 			if data:sub(1, 8) == "<roblox!" then
 				summary = summary .. " · binary"
@@ -1237,7 +1659,9 @@ safeButton({
 				busy = false
 				progress(1, ("saved %s"):format(human(#data)))
 				if saved then
-					if setReport then setReport(summary .. (" · saved -> %s"):format(name)) end
+					local extra = ""
+					if manifestPath then extra = (" · assets -> %s"):format(assetsFolder() or "") end
+					if setReport then setReport(summary .. (" · saved -> %s"):format(name) .. extra) end
 					notify("Saved", ("%s via %s · %d stamped -> %s"):format(human(#data), method, stamped, name), "green")
 				else
 					if setReport then setReport(summary .. " · save failed: no writefile") end
@@ -1256,9 +1680,18 @@ safeButton({
 				return
 			end
 			lastLink = url
+
+			local manLink = ""
+			if manifestJson and #manifestJson > 0 then
+				local mu = upload(manifestJson, ("GameGrabber_manifest_%d_%d.json"):format(game.PlaceId, os.time()))
+				if mu then manLink = mu end
+			end
+
 			progress(1, "done")
 			if setLink then setLink(url) end
-			if setReport then setReport(summary .. (" · uploaded via %s"):format(tostring(hostOrErr))) end
+			local finalLine = summary .. (" · uploaded via %s"):format(tostring(hostOrErr))
+			if manLink ~= "" then finalLine = finalLine .. (" · manifest %s"):format(manLink) end
+			if setReport then setReport(finalLine) end
 			local copied = copy(url)
 			notify("Done", (copied and "link copied · " or "link ready · ") .. stamped .. " stamped · " .. tostring(hostOrErr) .. " · " .. url, "green")
 		end)
@@ -1315,7 +1748,7 @@ safeButton({
 
 safeParagraph({
 	Title = "Notes",
-	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap. Bones whose parent is not a BasePart or Bone are skipped. Upload chain: TempFile.org -> 0x0.st -> Temp.sh -> Litterbox -> tmpfiles -> Uguu. Closing the window runs full teardown.",
+	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap. Bones whose parent is not a BasePart or Bone are skipped. Assets: every rbxassetid referenced by the dump is fetched into GameGrabber_<place>_<time>/assets with manifest.json; meshes request fmd format first. Upload chain: TempFile.org -> 0x0.st -> Temp.sh -> Litterbox -> tmpfiles -> Uguu. Closing the window wipes in-memory state; downloaded files stay on disk.",
 })
 
 pcall(function() Window:SelectTab(1) end)
