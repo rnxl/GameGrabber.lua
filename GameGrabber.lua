@@ -6,18 +6,21 @@
 	execute in-game. mobile + pc.
 
 	This revision:
-	- Caps raised: MAX_BYTES 400 MB -> 2 GB, PACKAGE_LIMIT 200 MB -> 2 GB,
-	  MAX_ASSET_TOTAL 256 MB -> 1 GB, MAX_ASSET_BYTES 64 MB -> 256 MB,
-	  MAX_ASSET_COUNT 4000 -> 10000.
-	- gofile.io added as the first host: no size cap on free tier, JSON API,
-	  works for very large dumps.
-	- Catbox added: 200 MB cap, permanent storage, plain-text URL response.
-	- Per-service size gates: every host declares maxBytes; upload() skips
-	  hosts whose cap is below the payload instead of wasting a round trip
-	  on a guaranteed 413/400.
-	- zipData is cleared before the XML fallback upload to lower peak memory.
-	- Error string lists every attempted host with its actual response, and
-	  which hosts were skipped for size, so a failed run explains itself.
+	- Service filter: any Instance that is a service not in the place-content
+	  whitelist (UserGameSettings, UserInputService, GuiService, VRService,
+	  CoreGui, StudioService, MessageBusService, ...) is skipped. This is what
+	  caused "UserGameSettings cannot be parented to Game" — getinstances()
+	  was walking client-only services and emitting them as root-level items.
+	  Studio only accepts place-valid services as children of Game.
+	- CoreGui removed from SERVICES whitelist (client-only; Studio rejects it).
+	- ServerStorage and ServerScriptService added to the whitelist (empty on
+	  client, harmless, valid place roots).
+	- Detection is three-layered: whitelist set, explicit NEVER_SERIALIZE_CLASSES
+	  denylist, and game:FindService(cls) == inst as a general service detector.
+	- Skipped services are counted in stats.skippedService and surfaced in the
+	  report line.
+	- Everything else (Bone parent check, referent pre-pass, linear validator,
+	  asset capture, zip packaging, host size gates, full teardown) unchanged.
 ]]
 
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -101,6 +104,7 @@ end
 
 local stats
 local skippedBones = {}
+local skippedServices = {}
 local assetMap, assetOrder = {}, {}
 local assetsRoot = nil
 
@@ -109,8 +113,10 @@ local function resetStats()
 		dropped = {}, failedRead = 0, refMiss = 0, truncated = false, emitted = 0, skippedBone = 0,
 		openItem = 0, closeItem = 0, openProp = 0, closeProp = 0,
 		assetsFound = 0, assetsSaved = 0, assetsFailed = 0, assetsSkipped = 0, assetsBytes = 0,
+		skippedService = 0,
 	}
 	skippedBones = {}
+	skippedServices = {}
 	assetMap, assetOrder = {}, {}
 end
 resetStats()
@@ -195,7 +201,7 @@ local function copy(text)
 	return false
 end
 
---==================== zip writer (STORED, no compression) ====================
+--==================== zip writer ====================
 local zip = {}
 
 do
@@ -328,6 +334,74 @@ do
 	end
 end
 
+--==================== service whitelist / denylist ====================
+-- Only services that are valid place roots are emitted as root items.
+-- Client-only services (UserGameSettings, UserInputService, CoreGui, ...)
+-- are rejected by Studio with "Invalid parent for Service" if present.
+local SERVICES = {
+	"Workspace", "Lighting", "ReplicatedFirst", "ReplicatedStorage", "StarterGui",
+	"StarterPack", "StarterPlayer", "SoundService", "MaterialService", "Teams",
+	"Chat", "TextChatService", "Players",
+	"ServerStorage", "ServerScriptService",
+}
+
+local WHITELIST_SET = {}
+for _, name in ipairs(SERVICES) do WHITELIST_SET[name] = true end
+
+local NEVER_SERIALIZE_CLASSES = {
+	UserGameSettings = true,
+	UserInputService = true,
+	GuiService = true,
+	VRService = true,
+	ContextActionService = true,
+	HapticService = true,
+	VirtualInputManager = true,
+	VirtualUser = true,
+	CoreGui = true,
+	PluginGuiService = true,
+	StudioService = true,
+	MessageBusService = true,
+	CaptureService = true,
+	AppStorageService = true,
+	LocalizationService = true,
+	IXPService = true,
+	ProcessInstancePhysicsService = true,
+	RuntimeScriptService = true,
+	BrowserService = true,
+	Visit = true,
+	GuidRegistryService = true,
+	Stats = true,
+	LogService = true,
+	Selection = true,
+	ChangeHistoryService = true,
+	TestService = true,
+	DebuggerManager = true,
+	PluginDebugService = true,
+	NetworkServer = true,
+	NetworkClient = true,
+	TextService = true,
+	TouchInputService = true,
+	MouseService = true,
+	ScriptEditorService = true,
+	StudioTheme = true,
+	DragDetectorService = true,
+	GamepadService = true,
+}
+
+local hasFindService = type(game.FindService) == "function"
+
+local function isNonPlaceService(inst)
+	local ok, cls = pcall(function() return inst.ClassName end)
+	if not ok or not cls then return false end
+	if WHITELIST_SET[cls] then return false end
+	if NEVER_SERIALIZE_CLASSES[cls] then return true end
+	if hasFindService then
+		local okf, found = pcall(function() return game:FindService(cls) end)
+		if okf and found == inst then return true end
+	end
+	return false
+end
+
 --==================== asset collection ====================
 local function assetIdsIn(s)
 	local ids = {}
@@ -437,7 +511,7 @@ local function scanInstanceAssets(inst)
 	end
 end
 
---==================== bone validity ====================
+--==================== bone validity + emittability ====================
 local function isValidBoneParent(inst)
 	local ok, p = pcall(function() return inst.Parent end)
 	if not ok or not p then return false end
@@ -449,6 +523,16 @@ end
 local function isEmittable(inst)
 	local ok, cls = pcall(function() return inst.ClassName end)
 	if not ok or not cls then return false end
+
+	-- client-only services are never valid place content
+	if isNonPlaceService(inst) then
+		if not skippedServices[inst] then
+			skippedServices[inst] = true
+			stats.skippedService = stats.skippedService + 1
+		end
+		return false
+	end
+
 	if cls ~= "Bone" then return true end
 	if isValidBoneParent(inst) then return true end
 	if not skippedBones[inst] then
@@ -1074,12 +1158,6 @@ local function dumpRoot(inst, depth)
 end
 
 --==================== root collection ====================
-local SERVICES = {
-	"Workspace", "Lighting", "ReplicatedFirst", "ReplicatedStorage", "StarterGui",
-	"StarterPack", "StarterPlayer", "SoundService", "MaterialService", "Teams",
-	"Chat", "TextChatService", "Players", "CoreGui",
-}
-
 local function collectRoots()
 	local roots, rootSet = {}, {}
 
@@ -1406,7 +1484,6 @@ local function expiryHours()
 	return 24
 end
 
--- gofile.io: no cap on free tier, JSON API, works for very large payloads
 local function uploadGofile(data, fileName)
 	local body, boundary = buildMultipart({}, "file", fileName, data)
 	local endpoints = {
@@ -1438,7 +1515,6 @@ local function uploadGofile(data, fileName)
 	return nil, lastErr
 end
 
--- Catbox: 200 MB cap, permanent, plain-text URL response
 local function uploadCatbox(data, fileName)
 	local body, boundary = buildMultipart(
 		{ { "reqtype", "fileupload" } },
@@ -1774,7 +1850,7 @@ end
 --==================== ui build ====================
 safeParagraph({
 	Title = "GameGrabber",
-	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script, validates the result, captures every referenced texture/mesh/asset into an assets folder with a manifest, packages the whole thing into a zip, then uploads it to a chain of file hosts with per-host size gates. Caps raised to 2 GB XML, 2 GB package, 1 GB assets; gofile.io and Catbox added for large dumps. Closing the window wipes every buffer and reference this script holds.",
+	Desc = "Pulls every readable instance, property and script into a single rbxlx, stamps each script, validates the result, captures every referenced texture/mesh/asset into an assets folder with a manifest, packages the whole thing into a zip, then uploads it to a chain of file hosts with per-host size gates. Client-only services (UserGameSettings, UserInputService, CoreGui, ...) are skipped so Studio opens the dump cleanly. Closing the window wipes every buffer and reference this script holds.",
 })
 
 do
@@ -1962,6 +2038,9 @@ safeButton({
 			if stats.skippedBone > 0 then
 				summary = summary .. (" · skipped %d orphan bone(s)"):format(stats.skippedBone)
 			end
+			if stats.skippedService > 0 then
+				summary = summary .. (" · skipped %d non-place service(s)"):format(stats.skippedService)
+			end
 			if stats.assetsFound and stats.assetsFound > 0 then
 				summary = summary .. (" · assets %d saved / %d found"):format(stats.assetsSaved or 0, stats.assetsFound)
 			end
@@ -2080,7 +2159,7 @@ safeButton({
 
 safeParagraph({
 	Title = "Notes",
-	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. Caps: 2 GB XML, 2 GB package, 1 GB assets, 256 MB per asset. Host order with size gates: gofile.io (10 GB) -> Temp.sh (4 GB) -> Litterbox (1 GB) -> 0x0.st (512 MB) -> Catbox (200 MB) -> TempFile.org (100 MB) -> tmpfiles (100 MB) -> Uguu (128 MB). Hosts smaller than the payload are skipped. If every remaining host fails, the error string shows the payload size and each host's actual response. Closing the window wipes in-memory state; downloaded files stay on disk.",
+	Desc = "server scripts only appear if the executor can decompile them or they leaked into nil. terrain geometry, ServerStorage contents and CSG data are usually unrecoverable. 400 MB hard cap. Bones whose parent is not a BasePart or Bone are skipped. Client-only services (UserGameSettings, UserInputService, GuiService, VRService, ContextActionService, HapticService, VirtualInputManager, VirtualUser, CoreGui, StudioService, MessageBusService, CaptureService, ...) are skipped so Studio opens the dump cleanly; Services whitelist: Workspace, Lighting, ReplicatedFirst, ReplicatedStorage, StarterGui, StarterPack, StarterPlayer, SoundService, MaterialService, Teams, Chat, TextChatService, Players, ServerStorage, ServerScriptService. Upload chain: gofile.io (10 GB) -> Temp.sh (4 GB) -> Litterbox (1 GB) -> 0x0.st (512 MB) -> Catbox (200 MB) -> TempFile.org (100 MB) -> tmpfiles (100 MB) -> Uguu (128 MB). Hosts smaller than the payload are skipped.",
 })
 
 pcall(function() Window:SelectTab(1) end)
